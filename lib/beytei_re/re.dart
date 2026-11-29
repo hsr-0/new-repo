@@ -246,7 +246,7 @@ class AppConstants {
   static const String CACHE_KEY_MENU_PREFIX = 'cache_menu_restaurant_';
   static const String CACHE_TIMESTAMP_PREFIX = 'cache_time_';
   static const Duration menuCacheLifetime = Duration(hours: 8);
-  static const Duration restaurantsCacheLifetime = Duration(hours: 24);
+  static const Duration restaurantsCacheLifetime = Duration(hours: 4);
   // Only restaurant state, NOT the catalog, is revalidated frequently.
   static const Duration restaurantStatusFreshness = Duration(seconds: 75);
 }
@@ -304,7 +304,7 @@ class BeyteiMenuCacheEvents {
     }
     if (menuContentChanged) {
       // Keep the old home snapshot for instant painting; revalidate its catalog
-      // next entry. A status-only push never invalidates the 24-hour catalog.
+      // next entry. A status-only push never invalidates the 4-hour catalog.
       for (final key in prefs.getKeys().where((x) =>
           x.startsWith('${AppConstants.CACHE_TIMESTAMP_PREFIX}home_'))) {
         await prefs.setInt(key, 0);
@@ -1832,7 +1832,7 @@ class CustomerProvider with ChangeNotifier {
   Map<int, List<FoodItem>> _menuItems = {};
   final Map<int, List<dynamic>> _menuSections = {};
   final Map<int, bool> _menuAcceptingOrders = {};
-  // Separate live status from the 8h menu cache and 24h catalog cache.
+  // Separate live status from the 8h menu cache and 4h catalog cache.
   final Map<int, bool> _liveAcceptingOrders = {};
   final Map<int, DateTime> _liveStatusFetchedAt = {};
   final Map<int, String> _menuOperationMode = {};
@@ -2011,6 +2011,8 @@ class CustomerProvider with ChangeNotifier {
   // BEYTEI V47: separate live joint promotions feed; old on_sale offers remain untouched.
   List<BeyteiJointRestaurantOffer> _jointRestaurantOffers = [];
   int _jointRequestedAreaId = -1;
+  int _jointOfferRequestSequence = 0;
+  Timer? _jointOfferExpiryTimer;
 
   int _lastLoadedAreaId = -1;
   bool _isRefreshingStatuses = false;
@@ -2041,7 +2043,20 @@ class CustomerProvider with ChangeNotifier {
   }
   Map<int, List<FoodItem>> get menuItems => _menuItems;
   List<Offer> get activeOffers => _activeOffers;
-  List<BeyteiJointRestaurantOffer> get jointRestaurantOffers => _jointRestaurantOffers;
+  List<BeyteiJointRestaurantOffer> get jointRestaurantOffers =>
+      _jointRestaurantOffers.where((o) => o.isCurrent).toList(growable: false);
+
+  void _scheduleJointOfferExpiry() {
+    _jointOfferExpiryTimer?.cancel();
+    final dates = _jointRestaurantOffers.map((o) => o.expiresAt)
+        .whereType<DateTime>().where((d) => d.isAfter(DateTime.now())).toList()..sort();
+    if (dates.isEmpty) return;
+    _jointOfferExpiryTimer = Timer(dates.first.difference(DateTime.now()), () {
+      _jointRestaurantOffers = jointRestaurantOffers;
+      notifyListeners();
+      _scheduleJointOfferExpiry();
+    });
+  }
 
   bool get isLoadingHome => _isLoadingHome;
   bool get isLoadingRestaurants => _isLoadingHome;
@@ -2065,6 +2080,9 @@ class CustomerProvider with ChangeNotifier {
     _modernMenuIds.clear();
     _activeOffers = [];
     _jointRestaurantOffers = [];
+    _jointRequestedAreaId = -1;
+    _jointOfferRequestSequence++;
+    _jointOfferExpiryTimer?.cancel();
     _lastLoadedAreaId = -1;
     _lastStatusRefresh = null;
     _hasError = false;
@@ -2074,6 +2092,11 @@ class CustomerProvider with ChangeNotifier {
   // BEYTEI V47: live promotion catalogue. Never calculate/authorize money from this feed.
   // If server/feature flag is unavailable, preserve existing on-sale offers.
   Future<void> fetchJointRestaurantOffers(int areaId) async {
+    final request = ++_jointOfferRequestSequence;
+    if (_jointRequestedAreaId != areaId) {
+      _jointRestaurantOffers = [];
+      _jointOfferExpiryTimer?.cancel();
+    }
     _jointRequestedAreaId = areaId;
     try {
       final uri = Uri.parse(
@@ -2081,8 +2104,9 @@ class CustomerProvider with ChangeNotifier {
       final response = await http.get(uri, headers: {'Accept':'application/json'})
           .timeout(const Duration(seconds: 8));
       if (response.statusCode != 200) {
-        if (_jointRequestedAreaId == areaId) {
+        if (_jointRequestedAreaId == areaId && request == _jointOfferRequestSequence) {
           _jointRestaurantOffers = [];
+          _jointOfferExpiryTimer?.cancel();
           notifyListeners();
         }
         return;
@@ -2090,8 +2114,9 @@ class CustomerProvider with ChangeNotifier {
       final data = json.decode(response.body);
       if (data is! Map || data['success'] != true || data['checkout_ready'] != true ||
           data['offers'] is! List) {
-        if (_jointRequestedAreaId == areaId) {
+        if (_jointRequestedAreaId == areaId && request == _jointOfferRequestSequence) {
           _jointRestaurantOffers = [];
+          _jointOfferExpiryTimer?.cancel();
           notifyListeners();
         }
         return;
@@ -2100,15 +2125,17 @@ class CustomerProvider with ChangeNotifier {
           .whereType<Map>()
           .map((row) => BeyteiJointRestaurantOffer.fromJson(
           Map<String, dynamic>.from(row)))
-          .where((o) => o.restaurantId > 0 && o.areaId == areaId && o.checkoutReady)
+          .where((o) => o.restaurantId > 0 && o.areaId == areaId && o.checkoutReady && o.isCurrent)
           .toList();
       // Area switch protection: never show Aziziyah offers in another zone.
-      if (_jointRequestedAreaId != areaId) return;
+      if (_jointRequestedAreaId != areaId || request != _jointOfferRequestSequence) return;
       _jointRestaurantOffers = rows;
+      _scheduleJointOfferExpiry();
       notifyListeners();
     } catch (_) {
-      if (_jointRequestedAreaId == areaId) {
+      if (_jointRequestedAreaId == areaId && request == _jointOfferRequestSequence) {
         _jointRestaurantOffers = [];
+        _jointOfferExpiryTimer?.cancel();
         notifyListeners();
       }
     }
@@ -2216,7 +2243,7 @@ class CustomerProvider with ChangeNotifier {
     }
   }
 
-  // Catalog remains cached for 24 hours; opening flags are independent.
+  // Catalog remains cached for 4 hours; opening flags are independent.
   // A short throttle avoids duplicate calls if several home widgets load together.
   Future<void> _refreshRestaurantStatusesSilently(int areaId,
       {bool force = false}) async {
@@ -2231,7 +2258,7 @@ class CustomerProvider with ChangeNotifier {
       if (!success || _lastLoadedAreaId != areaId) return;
       _lastStatusRefresh = DateTime.now();
       notifyListeners();
-      // Update cached flags without extending the 24-hour catalog TTL.
+      // Update cached flags without extending the 4-hour catalog TTL.
       await _persistCurrentRestaurantStatuses(areaId);
     } catch (error) {
       debugPrint('Background restaurant status sync skipped: $error');
@@ -2538,6 +2565,13 @@ class CustomerProvider with ChangeNotifier {
     final minutesDiff = diff / 1000 / 60;
 
     return diff >= 0 && minutesDiff < minutes;
+  }
+
+  @override
+  void dispose() {
+    _jointOfferRequestSequence++;
+    _jointOfferExpiryTimer?.cancel();
+    super.dispose();
   }
 }
 
@@ -4640,6 +4674,9 @@ class PremiumCampaignProvider with ChangeNotifier {
   final ApiService _apiService = ApiService();
 
   Map<String, dynamic>? _config;
+  Timer? _campaignExpiryTimer;
+  int _campaignRequestSequence = 0;
+  int? _campaignAreaId;
   Map<String, dynamic>? _cartValidationResult;
   bool _isLoading = false;
   bool _hasShownPopup = false;
@@ -4649,7 +4686,41 @@ class PremiumCampaignProvider with ChangeNotifier {
   double _discountedDeliveryFee = 0.0;
   String _outsidePolygonMessage = '';
 
-  Map<String, dynamic>? get config => _config;
+  Map<String, dynamic>? get config {
+    final end = DateTime.tryParse('${_config?['ends_at'] ?? ''}');
+    return end != null && !DateTime.now().isBefore(end) ? null : _config;
+  }
+
+  void _clearCampaign() {
+    _campaignExpiryTimer?.cancel();
+    _config = null;
+    _cartValidationResult = null;
+    _targetPolygon = [];
+    _discountedDeliveryFee = 0;
+    _outsidePolygonMessage = '';
+  }
+
+  void _scheduleCampaignExpiry() {
+    _campaignExpiryTimer?.cancel();
+    final end = DateTime.tryParse('${_config?['ends_at'] ?? ''}');
+    if (end == null) return;
+    final delay = end.difference(DateTime.now());
+    if (delay <= Duration.zero) {
+      _clearCampaign();
+      return;
+    }
+    _campaignExpiryTimer = Timer(delay, () {
+      _clearCampaign();
+      notifyListeners();
+    });
+  }
+
+  @override
+  void dispose() {
+    _campaignRequestSequence++;
+    _campaignExpiryTimer?.cancel();
+    super.dispose();
+  }
   Map<String, dynamic>? get cartValidationResult => _cartValidationResult;
   bool get isLoading => _isLoading;
 
@@ -4658,21 +4729,28 @@ class PremiumCampaignProvider with ChangeNotifier {
   double get discountedDeliveryFee => _discountedDeliveryFee;
   String get outsidePolygonMessage => _outsidePolygonMessage;
 
-  bool get hasDeliveryDiscount => _config != null &&
+  bool get hasDeliveryDiscount => config != null &&
       _config!['discount_type'] == 'delivery_fee' &&
       _discountedDeliveryFee > 0 &&
       _targetPolygon.isNotEmpty;
 
   Future<void> fetchCampaignConfig(int currentAreaId) async {
+    final request = ++_campaignRequestSequence;
+    if (_campaignAreaId != currentAreaId) {
+      _clearCampaign();
+      _hasShownPopup = false;
+      _campaignAreaId = currentAreaId;
+    }
     try {
       // ✅ التعديل الجوهري: إضافة area_id إلى رابط الـ API ليعرف السيرفر أي حملة يجلب
       final response = await http.get(
         Uri.parse('$BEYTEI_URL/wp-json/restaurant-app/v1/premium-campaign-config?area_id=$currentAreaId'),
       ).timeout(const Duration(seconds: 10));
 
+      if (request != _campaignRequestSequence) return;
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
-        bool isActive = data['show_campaign'] ?? false;
+        bool isActive = data['show_campaign'] == true;
 
         // التحقق مما إذا كانت الحملة مفعلة لهذه المنطقة تحديداً
         if (isActive) {
@@ -4702,14 +4780,19 @@ class PremiumCampaignProvider with ChangeNotifier {
 
           print("🚚 [PremiumCampaign] خصم التوصيل: ${_discountedDeliveryFee} د.ع");
           print("🗺️ [PremiumCampaign] نقاط المضلع: ${_targetPolygon.length}");
+          _scheduleCampaignExpiry();
         } else {
-          _config = null;
-          _targetPolygon = [];
-          _discountedDeliveryFee = 0.0;
+          _clearCampaign();
         }
+        notifyListeners();
+      } else {
+        _clearCampaign();
         notifyListeners();
       }
     } catch (e) {
+      if (request != _campaignRequestSequence) return;
+      _clearCampaign();
+      notifyListeners();
       print("⚠️ فشل جلب إعدادات الحملة: $e");
     }
   }
@@ -4805,7 +4888,7 @@ class PremiumCampaignProvider with ChangeNotifier {
     _hasShownPopup = true;
   }
 
-  bool get shouldShowPopup => _config != null && !_hasShownPopup;
+  bool get shouldShowPopup => config != null && !_hasShownPopup;
 
   // =======================================================================
   // 🔥 دوال الحساب المحلي (التقريب لأقرب 250 ومنع التخفيض المزدوج والحدود) 🔥
@@ -4813,7 +4896,7 @@ class PremiumCampaignProvider with ChangeNotifier {
 
   // 🔥 الدالة الجديدة: حساب الخصم الفعلي للمنتج بالتسلسل لمعرفة متى يتوقف الخصم
   double _getItemActualDiscount(FoodItem item, List<FoodItem> cartItems, int restaurantId) {
-    if (_config == null) return 0.0;
+    if (config == null) return 0.0;
     List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
     if (!included.contains(restaurantId)) return 0.0;
     if (item.hasIndividualSale) return 0.0; // لا خصم على المنتجات المخفضة أصلاً
@@ -4879,7 +4962,7 @@ class PremiumCampaignProvider with ChangeNotifier {
   // 🔥 1. حساب السعر للوجبة الواحدة (يدعم التوقف عند نفاد الخصم)
   Map<String, dynamic> calculateItemPrice(FoodItem item, int restaurantId, {List<FoodItem>? cartItems}) {
     if (item.hasIndividualSale) return {'has_discount': false, 'price': item.finalPrice};
-    if (_config == null) return {'has_discount': false, 'price': item.finalPrice};
+    if (config == null) return {'has_discount': false, 'price': item.finalPrice};
 
     List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
     if (!included.contains(restaurantId)) return {'has_discount': false, 'price': item.finalPrice};
@@ -4941,7 +5024,7 @@ class PremiumCampaignProvider with ChangeNotifier {
 
   // 2. حساب قيمة الخصم الكلي للسلة (مع مراعاة المنتجات المخفضة أصلاً والحدود)
   double calculateActualDiscount(List<FoodItem> cartItems, int restaurantId) {
-    if (_config == null) return 0.0;
+    if (config == null) return 0.0;
 
     List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
     if (!included.contains(restaurantId)) return 0.0;
@@ -4982,7 +5065,7 @@ class PremiumCampaignProvider with ChangeNotifier {
 
   // 3. بيانات الشريط التحفيزي (Upsell Banner)
   Map<String, dynamic> getSmartUpsellData(List<FoodItem> cartItems, int restaurantId) {
-    if (_config == null) return {'show': false};
+    if (config == null) return {'show': false};
 
     List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
     if (!included.contains(restaurantId)) return {'show': false};
@@ -5606,12 +5689,14 @@ class BeyteiJointRestaurantOffer {
   final int merchantPercent;
   final bool freeDelivery;
   final bool checkoutReady;
+  final DateTime? expiresAt;
+  bool get isCurrent => expiresAt == null || DateTime.now().isBefore(expiresAt!);
 
   const BeyteiJointRestaurantOffer({required this.campaignId,
     required this.restaurantId,required this.areaId,required this.title,
     required this.badge,required this.platformPercent,
     required this.merchantPercent,required this.freeDelivery,
-    required this.checkoutReady});
+    required this.checkoutReady, this.expiresAt});
 
   factory BeyteiJointRestaurantOffer.fromJson(Map<String,dynamic> json) {
     int number(dynamic v) => int.tryParse('${v ?? ''}') ?? 0;
@@ -5623,6 +5708,7 @@ class BeyteiJointRestaurantOffer {
       merchantPercent:number(json['merchant_percent']),
       freeDelivery:json['free_delivery']==true,
       checkoutReady:json['checkout_ready']==true,
+      expiresAt: DateTime.tryParse('${json['ends_at'] ?? ''}'),
     );
   }
 }
@@ -5630,59 +5716,79 @@ class BeyteiJointRestaurantOffer {
 class _BeyteiV47OfferView {
   final Restaurant store;
   final String badge;
-  final String details;
   final bool isFreeDelivery;
-  const _BeyteiV47OfferView(this.store,this.badge,this.details,this.isFreeDelivery);
+  final bool isBoxReward;
+  const _BeyteiV47OfferView(this.store, this.badge,
+      this.isFreeDelivery, {this.isBoxReward = false});
 }
 
-// A compact restaurant card for a horizontally scrollable TWO-row offer grid.
+// V49: old premium-card visual language; compact vertical cards in two rows.
 class BeyteiV47RestaurantOfferCard extends StatelessWidget {
   final Restaurant store;
   final String badge;
-  final String details;
   final bool isFreeDelivery;
-  const BeyteiV47RestaurantOfferCard({super.key,required this.store,
-    required this.badge,required this.details,required this.isFreeDelivery});
+  final bool isBoxReward;
+  const BeyteiV47RestaurantOfferCard({super.key, required this.store,
+    required this.badge, required this.isFreeDelivery,
+    this.isBoxReward = false});
 
-  @override Widget build(BuildContext context) {
-    const sky=Color(0xFF119ED9);
-    final canOrder=store.isOpen && store.isDeliverable;
-    return InkWell(
-      onTap:()=>Navigator.push(context, MaterialPageRoute(
-          builder: (_) => MenuScreen(restaurant:store))),
-      borderRadius:BorderRadius.circular(16),
-      child:Container(
-        decoration:BoxDecoration(color:Colors.white,borderRadius:BorderRadius.circular(16),
-            border:Border.all(color:const Color(0xFFD6EDF9)),
-            boxShadow:const [BoxShadow(color:Color(0x12016B9F),blurRadius:8,offset:Offset(0,3))]),
-        child:Row(children:[
-          ClipRRect(borderRadius:const BorderRadius.horizontal(left:Radius.circular(15)),
-              child:CachedNetworkImage(imageUrl:store.imageUrl,width:87,height:double.infinity,
-                  fit:BoxFit.cover,errorWidget:(ctx,url,error)=>const Icon(Icons.storefront,color:sky))),
-          Expanded(child:Padding(padding:const EdgeInsets.fromLTRB(8,9,7,9),
-              child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
-                Text(store.name,maxLines:1,overflow:TextOverflow.ellipsis,
-                    style:const TextStyle(fontWeight:FontWeight.w800,fontSize:13,color:Color(0xFF153F56))),
-                const SizedBox(height:5),
-                Container(padding:const EdgeInsets.symmetric(horizontal:7,vertical:4),
-                    decoration:BoxDecoration(color:isFreeDelivery?const Color(0xFFE5F8FF):const Color(0xFFE9F8F1),
-                        borderRadius:BorderRadius.circular(7)),
-                    child:Row(mainAxisSize:MainAxisSize.min,children:[
-                      Icon(isFreeDelivery?Icons.local_shipping_outlined:Icons.percent,
-                          color:isFreeDelivery?sky:const Color(0xFF098858),size:13),
-                      const SizedBox(width:3),
-                      Flexible(child:Text(badge,maxLines:1,overflow:TextOverflow.ellipsis,
-                          style:TextStyle(fontSize:11,fontWeight:FontWeight.w800,
-                              color:isFreeDelivery?const Color(0xFF0784B4):const Color(0xFF08744C)))),
-                    ])),
-                const SizedBox(height:4),
-                Text(details,maxLines:1,overflow:TextOverflow.ellipsis,
-                    style:const TextStyle(color:Color(0xFF627A88),fontSize:10)),
-                const Spacer(),
-                Text(canOrder?'اطلب الآن':'مغلق حالياً',
-                    style:TextStyle(fontSize:10,fontWeight:FontWeight.w700,
-                        color:canOrder?sky:Colors.grey)),
-              ]))),
+  @override
+  Widget build(BuildContext context) {
+    final canOrder = store.isOpen && store.isDeliverable;
+    final Color badgeBg = isBoxReward ? Colors.amber.shade50 : Colors.red.shade50;
+    final Color badgeBorder = isBoxReward ? Colors.amber.shade400 : Colors.red.shade400;
+    final Color badgeColor = isBoxReward ? Colors.amber.shade800 : Colors.red.shade700;
+    final IconData badgeIcon = isBoxReward ? Icons.inventory_2 :
+    isFreeDelivery ? Icons.local_shipping_outlined : Icons.local_fire_department;
+    return Card(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+      elevation: 3,
+      shadowColor: (isBoxReward ? Colors.amber : Colors.red).withOpacity(0.25),
+      child: InkWell(
+        onTap: () => Navigator.push(context, MaterialPageRoute(
+            builder: (_) => MenuScreen(restaurant: store))),
+        child: Stack(fit: StackFit.expand, children: [
+          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Expanded(child: CachedNetworkImage(
+              imageUrl: store.imageUrl,
+              fit: BoxFit.cover,
+              placeholder: (_, __) => Container(color: Colors.grey.shade200),
+              errorWidget: (_, __, ___) => Container(color: Colors.grey.shade100,
+                  child: const Icon(Icons.storefront, color: Colors.grey, size: 32)),
+            )),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 7),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text(store.name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                const SizedBox(height: 4),
+                Container(
+                  constraints: const BoxConstraints(maxWidth: 150),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                  decoration: BoxDecoration(color: badgeBg,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: badgeBorder)),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(badgeIcon, color: badgeColor, size: 13),
+                    const SizedBox(width: 3),
+                    Flexible(child: Text(badge, maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: badgeColor, fontSize: 11,
+                            fontWeight: FontWeight.bold))),
+                  ]),
+                ),
+              ]),
+            ),
+          ]),
+          if (!canOrder)
+            Positioned.fill(child: Container(
+              color: Colors.black.withOpacity(0.58),
+              child: const Center(child: Text('مغلق حالياً',
+                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
+            )),
         ]),
       ),
     );
@@ -6544,6 +6650,14 @@ class _FoodItemBottomSheetState extends State<FoodItemBottomSheet> {
     );
   }
 }
+class _BeyteiPromotionException implements Exception {
+  final String message;
+  final String code;
+  const _BeyteiPromotionException(this.message, {this.code = ''});
+  @override
+  String toString() => message;
+}
+
 class ApiService {
   final String _authString = 'Basic ${base64Encode(utf8.encode('$CONSUMER_KEY:$CONSUMER_SECRET'))}';
   final CacheService _cacheService = CacheService();
@@ -7590,13 +7704,29 @@ class ApiService {
         }
         await OrderHistoryService().saveOrder(createdOrder);
         return createdOrder;
-      } else if (response.statusCode == 409) {
-        throw Exception('هذا الطلب تم استلامه مسبقاً. سيتم الاتصال بك لتأكيد الطلب.');
+      } else if (const [400, 409, 422, 503].contains(response.statusCode)) {
+        Map<String, dynamic>? error;
+        try {
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map) error = Map<String, dynamic>.from(decoded);
+        } catch (_) {}
+        final code = error?['code']?.toString() ?? '';
+        if (code.startsWith('promo_') || code.startsWith('premium_') ||
+            code == 'beytei_promo_reserve_failed' || code == 'invalid_campaign_code') {
+          throw _BeyteiPromotionException(
+              error?['message']?.toString() ?? 'تغير العرض؛ يرجى تحديث السلة.', code: code);
+        }
+        if (response.statusCode == 409) {
+          throw Exception('هذا الطلب تم استلامه مسبقاً. سيتم الاتصال بك لتأكيد الطلب.');
+        }
+        throw Exception('فشل إنشاء الطلب: ${response.statusCode}');
       } else {
         print("❌ [SubmitOrder] فشل إنشاء الطلب: ${response.statusCode}");
         print("   الرد: ${response.body}");
         throw Exception('فشل إنشاء الطلب: ${response.statusCode} - ${response.body}');
       }
+    } on _BeyteiPromotionException {
+      rethrow;
     } catch (e) {
       print("⚠️ [SubmitOrder] خطأ في الاتصال: $e");
       throw Exception('تأخر السيرفر أو انقطع الاتصال. يرجى التحقق من سجل الطلبات قبل إعادة المحاولة.');
@@ -11677,7 +11807,7 @@ class _MainScreenState extends State<MainScreen> {
         const BottomNavigationBarItem(
             icon: Icon(Icons.account_balance_wallet_outlined),
             activeIcon: Icon(Icons.account_balance_wallet),
-            label: 'محفظتي'
+            label: 'مكافآت وخصومات'
         ),
         const BottomNavigationBarItem(icon: Icon(Icons.history_outlined), activeIcon: Icon(Icons.history), label: 'طلباتي'),
         BottomNavigationBarItem(
@@ -11874,7 +12004,7 @@ class _CustomerWalletScreenState extends State<CustomerWalletScreen>
       appBar: AppBar(
         // ✅ التعديل الجذري: عنوان موحد لجميع المناطق
         title: const Text(
-          'صناديق بيتي 🎁',
+          'مكافآت وخصومات',
           style: TextStyle(fontWeight: FontWeight.bold, color: Colors.black87),
         ),
         centerTitle: true,
@@ -13590,15 +13720,11 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               for (final deal in provider.jointRestaurantOffers) {
                                 final store = available[deal.restaurantId];
                                 if (store == null || !added.add(store.id)) continue;
-                                final details = deal.freeDelivery
-                                    ? 'وفر أجرة التوصيل'
-                                    : deal.merchantPercent > 0 && deal.platformPercent > 0
-                                    ? '${deal.platformPercent}% بيتي + ${deal.merchantPercent}% المطعم'
-                                    : deal.merchantPercent > 0
-                                    ? '${deal.merchantPercent}% على حساب المطعم'
-                                    : '${deal.platformPercent}% على حساب بيتي';
+                                // Only the customer's total benefit is visible; funding shares are internal.
+                                final label = deal.freeDelivery ? 'توصيل مجاني'
+                                    : 'خصم ${deal.platformPercent + deal.merchantPercent}%';
                                 offers.add(_BeyteiV47OfferView(
-                                    store,deal.badge,details,deal.freeDelivery));
+                                    store,label,deal.freeDelivery));
                               }
                               final config = premiumProvider.config;
                               if (config != null) {
@@ -13609,41 +13735,46 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 final type=(config['discount_type']??'percent').toString();
                                 final value=double.tryParse('${config['discount_value']??0}')??0;
                                 final fee=double.tryParse('${config['discounted_delivery_fee']??0}')??0;
-                                final label = type=='delivery_fee' ? 'توصيل بـ ${fee.toInt()} د.ع'
+                                final isBoxReward = value == 0 && type != 'free_item' && type != 'delivery_fee';
+                                final label = isBoxReward ? 'اطلب واربح 🎁'
+                                    : type=='delivery_fee' ? (fee == 0 ? 'توصيل مجاني' : 'توصيل بـ ${fee.toInt()} د.ع')
                                     : type=='percent' ? 'خصم ${value.toInt()}%'
                                     : type=='fixed' ? 'خصم ${NumberFormat('#,###').format(value)} د.ع'
                                     : type=='free_item' ? 'هدية مجانية' : 'عرض حصري';
                                 for (final store in allStores) {
                                   if (!ids.contains(store.id) || !added.add(store.id)) continue;
                                   offers.add(_BeyteiV47OfferView(store,label,
-                                      'عرض بيتي لفترة محدودة',type=='delivery_fee'&&fee==0));
+                                      type=='delivery_fee'&&fee==0,isBoxReward:isBoxReward));
                                 }
                               }
                               if (offers.isEmpty) return const SizedBox.shrink();
-                              return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+                              // Two offers side-by-side on small lists; larger lists use two horizontal rows.
+                              final rows = offers.length > 2 ? 2 : 1;
+                              final screenWidth = MediaQuery.of(context).size.width;
+                              final cardWidth = ((screenWidth - 44) / 2).clamp(120.0, 165.0).toDouble();
+                              final scale = MediaQuery.of(context).textScaleFactor;
+                              final cardHeight = 154.0 + ((scale - 1).clamp(0.0, 2.0).toDouble() * 72);
+                              return Column(crossAxisAlignment:CrossAxisAlignment.center,children:[
                                 const Padding(padding:EdgeInsets.symmetric(horizontal:16),
-                                    child:Row(children:[
-                                      Icon(Icons.local_offer_outlined,color:Color(0xFF119ED9)),
-                                      SizedBox(width:8),
-                                      Text('عروض المطاعم في منطقتك',style:TextStyle(
-                                          fontSize:18,fontWeight:FontWeight.w800,color:Color(0xFF153F56))),
-                                    ])),
-                                const SizedBox(height:10),
-                                SizedBox(height:300,child:GridView.builder(
-                                  scrollDirection:Axis.horizontal,
-                                  physics:const BouncingScrollPhysics(),
-                                  padding:const EdgeInsets.symmetric(horizontal:16,vertical:3),
-                                  gridDelegate:const SliverGridDelegateWithFixedCrossAxisCount(
-                                      crossAxisCount:2,childAspectRatio:0.58,
-                                      mainAxisSpacing:10,crossAxisSpacing:10),
-                                  itemCount:offers.length,
-                                  itemBuilder:(ctx,i) {
-                                    final item=offers[i];
-                                    return BeyteiV47RestaurantOfferCard(
-                                        store:item.store,badge:item.badge,details:item.details,
-                                        isFreeDelivery:item.isFreeDelivery);
-                                  },
-                                )),
+                                    child:Text('خصومات حصرية الك 🎁',textAlign:TextAlign.center,
+                                        style:TextStyle(fontSize:18,fontWeight:FontWeight.bold,color:Colors.red))),
+                                const SizedBox(height:12),
+                                SizedBox(height:cardHeight * rows + (rows - 1) * 10.0 + 8.0,
+                                    child:GridView.builder(
+                                      scrollDirection:Axis.horizontal,
+                                      physics:const BouncingScrollPhysics(),
+                                      padding:const EdgeInsets.symmetric(horizontal:16,vertical:4),
+                                      gridDelegate:SliverGridDelegateWithFixedCrossAxisCount(
+                                          crossAxisCount:rows,mainAxisExtent:cardWidth,
+                                          mainAxisSpacing:10,crossAxisSpacing:10),
+                                      itemCount:offers.length,
+                                      itemBuilder:(ctx,i) {
+                                        final item=offers[i];
+                                        return BeyteiV47RestaurantOfferCard(
+                                            store:item.store,badge:item.badge,
+                                            isFreeDelivery:item.isFreeDelivery,isBoxReward:item.isBoxReward);
+                                      },
+                                    )),
                                 const SizedBox(height:20),
                               ]);
                             }),
@@ -16890,14 +17021,14 @@ class _CartScreenState extends State<CartScreen> with SingleTickerProviderStateM
           double premiumDiscount = premium.calculateActualDiscount(cart.items, restaurantId);
           final jointFeed=Provider.of<CustomerProvider>(context).jointRestaurantOffers;
           if (!cart.hasBoxReward && cart.appliedCoupon==null &&
-              cart.totalDiscountAmount<=0 &&
-              cart.items.every((item)=>item.categoryId==restaurantId)) {
+              cart.totalDiscountAmount<=0 && cart.items.isNotEmpty &&
+              cart.items.every((item)=>item.categoryId==restaurantId && !item.hasIndividualSale)) {
             for (final deal in jointFeed) {
               if (deal.restaurantId==restaurantId && deal.checkoutReady) {
                 final foodBase=(cart.totalPrice-cart.totalPlatformMarkup)
                     .clamp(0.0,double.infinity).toDouble();
-                premiumDiscount=(foodBase*(deal.platformPercent+deal.merchantPercent)/100)
-                    .roundToDouble();
+                premiumDiscount=(foodBase*deal.platformPercent/100).roundToDouble() +
+                    (foodBase*deal.merchantPercent/100).roundToDouble();
                 break;
               }
             }
@@ -17106,7 +17237,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
   bool _isEditingDeliveryProfile = true;
   bool _requiresLandmarkConfirmation = false;
   Map<String, String>? _savedProfileSnapshot;
-  final String _checkoutSessionId = const Uuid().v4();
+  String _checkoutSessionId = const Uuid().v4();
   bool _isCalculatingFees = true;
   bool _locationChosenInCheckout = false;
   double? _selectedCheckoutLat;
@@ -17464,7 +17595,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
               textDirection: ui.TextDirection.ltr,
               textInputAction: TextInputAction.next,
               inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp(r'[0-9+\s\-]')),
+                FilteringTextInputFormatter.allow(RegExp(r'[0-9٠-٩۰-۹+\s\-]')),
                 LengthLimitingTextInputFormatter(20),
               ],
               decoration: InputDecoration(
@@ -17652,6 +17783,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
       await Future.wait<void>([
         configProvider.fetchAndCacheConfig(),
         premium.fetchCampaignConfig(areaId),
+        Provider.of<CustomerProvider>(context, listen: false).fetchJointRestaurantOffers(areaId),
       ]);
       if (!mounted || request != _pricingSequence) return;
       if (configProvider.cachedConfig == null) {
@@ -17829,7 +17961,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     // No coupon, loyalty, box or mixed-restaurant stacking.
     if (restaurantId>0 && !widget.cart.hasBoxReward &&
         widget.cart.appliedCoupon == null && widget.cart.totalDiscountAmount <= 0 &&
-        widget.cart.items.every((i)=>i.categoryId==restaurantId)) {
+        widget.cart.items.every((i)=>i.categoryId==restaurantId && !i.hasIndividualSale)) {
       for (final deal in jointFeed) {
         if (deal.restaurantId==restaurantId && deal.checkoutReady) {
           jointPromotion=deal;break;
@@ -17843,9 +17975,17 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     final jointMerchantFood=jointPromotion==null?0.0:
     (foodBeforeMarkup*jointPromotion.merchantPercent/100).roundToDouble();
     final jointFoodDiscount=jointPlatformFood+jointMerchantFood;
+    // The expiry timer rebuilds this screen. Never submit an expired delivery
+    // promotion from a previously cached checkout quote.
+    final legacyDeliveryActive = _campaignIncludesRestaurant(premium, restaurantId) &&
+        premium.config?['discount_type'] == 'delivery_fee';
+    final expiredDeliveryQuote = !legacyDeliveryActive && _deliveryDiscountAmount > 0;
+    final effectiveDeliveryFee = expiredDeliveryQuote && _deliveryFee >= 0 &&
+        _originalDeliveryFee >= 0 ? _originalDeliveryFee : _deliveryFee;
+    final effectiveDeliveryDiscount = expiredDeliveryQuote ? 0.0 : _deliveryDiscountAmount;
     final originalDeliveryForPromo=_originalDeliveryFee>0?_originalDeliveryFee:
     (_deliveryFee>0?_deliveryFee:0.0);
-    final feeShownToCustomer=jointPromotion==null?(_deliveryFee>0?_deliveryFee:0.0):
+    final feeShownToCustomer=jointPromotion==null?(effectiveDeliveryFee>0?effectiveDeliveryFee:0.0):
     (jointPromotion.freeDelivery?0.0:originalDeliveryForPromo);
 
     double premiumDiscount = 0.0;
@@ -17894,7 +18034,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     // 🔥 المجموع الكلي للخصومات لإرساله للسيرفر (يشمل خصم التوصيل)
     // V47 WordPress independently reserves/verifies the finance quote.
     double totalDiscountSent = jointPromotion!=null ? 0.0 :
-    couponDiscount + premiumDiscount + boxRewardDiscount + _deliveryDiscountAmount;
+    couponDiscount + premiumDiscount + boxRewardDiscount + effectiveDeliveryDiscount;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF9F9F9),
@@ -17967,7 +18107,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                 ]),
               ),
             // 🔥 الرسالة الوهمية إذا كان الزبون خارج مضلع خصم التوصيل
-            if (_isOutsideDeliveryPolygon && _deliveryDiscountMessage.isNotEmpty)
+            if (legacyDeliveryActive && jointPromotion==null && _isOutsideDeliveryPolygon && _deliveryDiscountMessage.isNotEmpty)
               Container(
                 margin: const EdgeInsets.only(bottom: 15),
                 padding: const EdgeInsets.all(12),
@@ -18031,7 +18171,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                 child: Row(children: [
                   Icon(Icons.info_outline, color: Colors.orange.shade700, size: 18),
                   const SizedBox(width: 8),
-                  Expanded(child: Text("تم تعطيل كود الخصم العادي لأنك تستفيد من عرض المنصة المميز 🔥", style: TextStyle(color: Colors.orange.shade800, fontSize: 12, fontWeight: FontWeight.bold))),
+                  Expanded(child: Text("تم تعطيل كود الخصم العادي لأنك تستفيد من العرض المميز 🔥", style: TextStyle(color: Colors.orange.shade800, fontSize: 12, fontWeight: FontWeight.bold))),
                 ]),
               ),
             Container(
@@ -18042,7 +18182,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                 Expanded(child: TextFormField(
                     controller: _couponController,
                     enabled: !usedPremium && !_isApplyingCoupon,
-                    decoration: InputDecoration(hintText: usedPremium ? 'عرض المنصة مفعل تلقائياً' : 'ادخل كود الخصم هنا', border: InputBorder.none, contentPadding: const EdgeInsets.symmetric(horizontal: 10))
+                    decoration: InputDecoration(hintText: usedPremium ? 'العرض مفعل تلقائياً' : 'ادخل كود الخصم هنا', border: InputBorder.none, contentPadding: const EdgeInsets.symmetric(horizontal: 10))
                 )),
                 TextButton(
                   onPressed: (usedPremium || _isApplyingCoupon) ? null : () async {
@@ -18120,9 +18260,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                 _buildSummaryRow("سعر الطلبات:", widget.cart.totalPrice),
                 if (couponDiscount > 0) _buildSummaryRow("الخصم (البروموكود):", -couponDiscount, isDiscount: true),
                 if (premiumDiscount > 0) _buildSummaryRow("خصم العرض المميز 🔥:", -premiumDiscount, isDiscount: true),
-                if (jointPlatformFood>0) _buildSummaryRow('خصم منصة بيتي:',-jointPlatformFood,isDiscount:true),
-                if (jointMerchantFood>0) _buildSummaryRow('خصم المطعم:',-jointMerchantFood,isDiscount:true),
-                if (jointPromotion?.freeDelivery==true) _buildSummaryRow('خصم التوصيل المشترك:',
+                if (jointFoodDiscount>0) _buildSummaryRow('خصم العرض:',-jointFoodDiscount,isDiscount:true),
+                if (jointPromotion?.freeDelivery==true) _buildSummaryRow('خصم التوصيل:',
                     -originalDeliveryForPromo,isDiscount:true),
 
                 // عرض خصم الصندوق
@@ -18159,11 +18298,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                   const Text("بيبسي مجاني 🎁", style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.green)),
                 ])),
 
-                _buildSummaryRow('رسوم التوصيل:', jointPromotion==null?_deliveryFee:originalDeliveryForPromo,
+                _buildSummaryRow('رسوم التوصيل:', jointPromotion==null?effectiveDeliveryFee:originalDeliveryForPromo,
                     isLoading:_isCalculatingFees),
 
                 // 🔥 عرض تفاصيل خصم التوصيل (السعر الأصلي مشطوب + قيمة الخصم)
-                if (jointPromotion==null && _hasDeliveryDiscount && _deliveryDiscountAmount > 0) ...[
+                if (jointPromotion==null && _hasDeliveryDiscount && effectiveDeliveryDiscount > 0) ...[
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 4.0),
                     child: Row(
@@ -18175,7 +18314,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                       ],
                     ),
                   ),
-                  _buildSummaryRow("  🚚 خصم التوصيل:", -_deliveryDiscountAmount, isDiscount: true),
+                  _buildSummaryRow("  🚚 خصم التوصيل:", -effectiveDeliveryDiscount, isDiscount: true),
                 ],
 
                 if (_serviceFee > 0) _buildSummaryRow("رسوم الخدمة:", _serviceFee),
@@ -18201,6 +18340,14 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                   if (!await _saveDeliveryProfile(showMessage: false)) return;
                   if (!await _confirmUnusualPhoneIfNeeded()) return;
                   if (!mounted) return;
+                  if ((jointPromotion?.isCurrent == false) ||
+                      (usedPremium && premium.config == null) ||
+                      (effectiveDeliveryDiscount > 0 &&
+                          (!_campaignIncludesRestaurant(premium, restaurantId) ||
+                              premium.config?['discount_type'] != 'delivery_fee'))) {
+                    await _calculateInitialFees();
+                    return;
+                  }
                   setState(() => _isSubmitting = true);
                   try {
                     final prefs = await SharedPreferences.getInstance();
@@ -18218,7 +18365,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                       cartItems: widget.cart.items,
                       couponCode: finalCouponCode,
                       position: _capturedPosition,
-                      deliveryFee: jointPromotion==null?_deliveryFee:feeShownToCustomer,
+                      deliveryFee: jointPromotion==null?effectiveDeliveryFee:feeShownToCustomer,
                       // Original fee remains the amount owed to the driver.
                       originalDeliveryFee: _originalDeliveryFee > 0 ? _originalDeliveryFee : _deliveryFee, // للسائق
                       zoneId: currentZoneId,
@@ -18228,9 +18375,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                       checkoutSessionId: _checkoutSessionId,
                       discountAmount: totalDiscountSent,
                       finalTotal: grandTotal,
-                      usedPremiumCampaign: usedPremium && jointPromotion==null,
-                      deliveryDiscountAmount: jointPromotion==null && _deliveryDiscountAmount>0
-                          ?_deliveryDiscountAmount:null,
+                      usedPremiumCampaign: (usedPremium || effectiveDeliveryDiscount > 0) && jointPromotion==null,
+                      deliveryDiscountAmount: jointPromotion==null && effectiveDeliveryDiscount>0
+                          ?effectiveDeliveryDiscount:null,
                       jointPromotion:jointPromotion,
                       expectedPromotionTotalIqd:jointPromotion!=null?grandTotal.round():null,
                     );
@@ -18278,6 +18425,18 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                         builder: (_) => OrderTrackingScreen(order: createdOrder),
                       ),
                     );
+                  } on _BeyteiPromotionException catch (e) {
+                    if (mounted) {
+                      // Woo rejected the order before insertion and released its reservation.
+                      // Do not rotate on timeouts or uncertain submission failures.
+                      if (e.code == 'promo_price_changed') {
+                        _checkoutSessionId = const Uuid().v4();
+                      }
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(e.message), backgroundColor: Colors.red,
+                      ));
+                      await _calculateInitialFees();
+                    }
                   } catch (e) {
                     if (mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
@@ -20746,6 +20905,17 @@ class _EditProductScreenState extends State<EditProductScreen> {
 
 
 
+bool _beyteiIsEmptyBoxPrize(Map<String, dynamic> prize) {
+  final type = (prize['type'] ?? prize['prize_type'] ?? '').toString().toLowerCase();
+  if (const {'none', 'no_prize', 'better_luck', 'lose', 'loss', 'empty', 'no_win', 'try_again'}.contains(type)) return true;
+  const discountTypes = {'coupon_fixed', 'coupon_percent', 'discount', 'fixed', 'percent', 'coupon'};
+  final value = double.tryParse('${prize['value'] ?? prize['prize_value'] ?? ''}');
+  final percent = double.tryParse('${prize['discount_percentage'] ?? ''}') ?? 0;
+  final hasCode = (prize['coupon_code'] ?? '').toString().isNotEmpty;
+  if (type == 'free_item') return false;
+  return (discountTypes.contains(type) || hasCode) && value != null && value <= 0 && percent <= 0;
+}
+
 class SmartWalletProvider with ChangeNotifier {
   // ========== بيانات منطقة الكوت (84) - الكاش باك ==========
   int _currentOrders = 0;
@@ -20944,6 +21114,12 @@ class SmartWalletProvider with ChangeNotifier {
 
       _savedRewardId = prefs.getInt('saved_reward_id');
 
+      if (_savedCouponCode != null && _beyteiIsEmptyBoxPrize({
+        'type': _savedCouponType, 'value': _savedCouponValue, 'coupon_code': _savedCouponCode,
+      })) {
+        await clearSavedCoupon();
+        return;
+      }
       // التحقق من انتهاء الصلاحية
       if (_savedCouponExpiry != null && _savedCouponExpiry!.isBefore(DateTime.now())) {
         print("⏰ [SmartWallet] الكود منتهي الصلاحية، سيتم حذفه");
@@ -21029,8 +21205,9 @@ class SmartWalletProvider with ChangeNotifier {
         _streakDaysLeft = data['streak_days_left'] ?? 0;
         _lastWonPrizeName = data['last_won_prize']?.toString();
 
-        if (data['active_box_reward'] != null) {
-          _activeBoxReward = Map<String, dynamic>.from(data['active_box_reward']);
+        final activeReward = data['active_box_reward'];
+        if (activeReward is Map && !_beyteiIsEmptyBoxPrize(Map<String, dynamic>.from(activeReward))) {
+          _activeBoxReward = Map<String, dynamic>.from(activeReward);
           _hasUnclaimedBoxReward = true;
           print("🎁 [SmartWallet] تم استرجاع جائزة نشطة: ${_activeBoxReward!['title']}");
 
@@ -21050,13 +21227,21 @@ class SmartWalletProvider with ChangeNotifier {
               code: _activeBoxReward!['coupon_code'].toString(),
               title: _activeBoxReward!['title']?.toString() ?? 'جائزة الصندوق',
               type: _activeBoxReward!['type']?.toString() ?? 'discount',
-              value: double.tryParse(_activeBoxReward!['value']?.toString() ?? '0') ?? 0.0,
+              value: (double.tryParse('${_activeBoxReward!['value'] ?? ''}') ?? 0) > 0
+                  ? double.parse('${_activeBoxReward!['value']}')
+                  : (double.tryParse('${_activeBoxReward!['discount_percentage'] ?? ''}') ?? 0.0),
               restaurant: _activeBoxReward!['restaurant_name']?.toString(),
               expiry: expiry,
               rewardId: _activeBoxReward!['id'] is int ? _activeBoxReward!['id'] : int.tryParse(_activeBoxReward!['id']?.toString() ?? '0'),
             );
           }
         } else {
+          if (activeReward is Map && _beyteiIsEmptyBoxPrize(Map<String, dynamic>.from(activeReward))) {
+            final losingCode = (activeReward['coupon_code'] ?? '').toString();
+            if (losingCode.isNotEmpty && losingCode == _savedCouponCode) await clearSavedCoupon();
+            if (losingCode.isNotEmpty && losingCode == _lastCouponCode) _lastCouponCode = null;
+            _lastWonPrizeName = 'حظ أوفر';
+          }
           _activeBoxReward = null;
           _hasUnclaimedBoxReward = false;
         }
@@ -21177,10 +21362,21 @@ class SmartWalletProvider with ChangeNotifier {
           _silverBoxes = data['remaining_silver'] ?? _silverBoxes;
           _goldBoxes = data['remaining_gold'] ?? _goldBoxes;
           _diamondBoxes = data['remaining_diamond'] ?? _diamondBoxes;
-          _currentPrize = data['prize'];
-          _lastWonPrizeName = data['prize']?['title'];
+          final rawPrize = data['prize'];
+          _currentPrize = rawPrize is Map ? Map<String, dynamic>.from(rawPrize) : null;
+          if (_currentPrize != null && _beyteiIsEmptyBoxPrize(_currentPrize!)) {
+            // Keep any unrelated valid reward; do not store or display a zero coupon.
+            final losingCode = (_currentPrize!['coupon_code'] ?? '').toString();
+            if (losingCode.isNotEmpty && losingCode == _savedCouponCode) await clearSavedCoupon();
+            if (losingCode.isNotEmpty && losingCode == _lastCouponCode) _lastCouponCode = null;
+            _currentPrize = <String, dynamic>{'type':'no_prize','title':'حظ أوفر','value':0};
+          } else if (_currentPrize == null &&
+              (data['won'] == false || data['has_prize'] == false)) {
+            _currentPrize = <String, dynamic>{'type':'no_prize','title':'حظ أوفر','value':0};
+          }
+          _lastWonPrizeName = _currentPrize?['title'];
 
-          if (_currentPrize != null) {
+          if (_currentPrize != null && !_beyteiIsEmptyBoxPrize(_currentPrize!)) {
             final prizeType = _currentPrize!['type'] ?? '';
             if (prizeType == 'coupon_fixed' ||
                 prizeType == 'coupon_percent' ||
@@ -21207,7 +21403,9 @@ class SmartWalletProvider with ChangeNotifier {
                   code: _currentPrize!['coupon_code'].toString(),
                   title: _currentPrize!['title']?.toString() ?? 'جائزة الصندوق',
                   type: prizeType,
-                  value: double.tryParse(_currentPrize!['value']?.toString() ?? '0') ?? 0.0,
+                  value: (double.tryParse('${_currentPrize!['value'] ?? ''}') ?? 0) > 0
+                      ? double.parse('${_currentPrize!['value']}')
+                      : (double.tryParse('${_currentPrize!['discount_percentage'] ?? ''}') ?? 0.0),
                   restaurant: _currentPrize!['restaurant_name']?.toString(),
                   expiry: expiry,
                   rewardId: _currentPrize!['id'] is int ? _currentPrize!['id'] : int.tryParse(_currentPrize!['id']?.toString() ?? '0'),
@@ -21282,6 +21480,7 @@ class _BoxOpeningAnimationState extends State<BoxOpeningAnimation>
   bool _isOpen = false;
   bool _isLoading = true;
   Map<String, dynamic>? _prizeData;
+  bool get _noPrize => _prizeData != null && _beyteiIsEmptyBoxPrize(_prizeData!);
 
   // 🔥 متحركات الأنيميشن (بدون صوت)
   late AnimationController _shakeCtrl;
@@ -21438,8 +21637,24 @@ class _BoxOpeningAnimationState extends State<BoxOpeningAnimation>
               },
             ),
 
+            if (_isOpen && _noPrize)
+              Positioned(
+                bottom: 60, left: 24, right: 24,
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Text('حظ أوفر', textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.amber, fontSize: 30, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 8),
+                  const Text('نتمنى لك التوفيق في المرة القادمة', textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.white70, fontSize: 15)),
+                  const SizedBox(height: 20),
+                  SizedBox(width: double.infinity, child: ElevatedButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('عودة'),
+                  )),
+                ]),
+              ),
             // 🔥🔥🔥 الأزرار الواضحة 🔥🔥🔥
-            if (_isOpen)
+            if (_isOpen && !_noPrize)
               Positioned(
                 bottom: 80,
                 left: 30,
@@ -21463,8 +21678,9 @@ class _BoxOpeningAnimationState extends State<BoxOpeningAnimation>
                         ),
                         icon: const Icon(Icons.card_giftcard, size: 24),
                         label: const Text(
-                          'عرض الكود في المحفظة 💳',
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                          'عرض الكود في المكافآت والخصومات 🎁',
+                          maxLines: 2, textAlign: TextAlign.center,
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                         ),
                       ),
                     ),
