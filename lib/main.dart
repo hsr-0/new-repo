@@ -635,9 +635,23 @@ class _BeyteiMicrophonePermission {
 /// الإشعارات كما كانت، ثم شرح الميكروفون دون إجبار الزبون على الموافقة.
 Future<void> requestSecondaryPermissions() async {
   try {
-    final notifStatus = await Permission.notification.status;
-    if (!notifStatus.isGranted && !notifStatus.isPermanentlyDenied) {
-      await Permission.notification.request();
+    if (Platform.isIOS) {
+      // Ask after the first frame, using Firebase's native authorization API.
+      // CocoaPods may compile out permission_handler's notification strategy.
+      final settings = await FirebaseMessaging.instance.getNotificationSettings();
+      if (settings.authorizationStatus == AuthorizationStatus.notDetermined) {
+        await FirebaseMessaging.instance.requestPermission(
+          alert: true,
+          badge: true,
+          sound: true,
+        );
+      }
+    } else {
+      // Preserve the original Android permission flow.
+      final notifStatus = await Permission.notification.status;
+      if (!notifStatus.isGranted && !notifStatus.isPermanentlyDenied) {
+        await Permission.notification.request();
+      }
     }
   } catch (error) {
     debugPrint('⚠️ Notification permission: $error');
