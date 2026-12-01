@@ -219,6 +219,19 @@ Map<String, dynamic> normalizeNativeCallPayload(Map<String, dynamic> payload) {
 // =======================================================================
 // 🔥 دالة التوجيه الموحدة
 // =======================================================================
+// The scene and Firebase can both report the same iOS notification tap.
+final Set<String> _handledIOSNotificationOpenIds = <String>{};
+
+void _handleNotificationOpen(Map<String, dynamic> data, String? messageId) {
+  if (Platform.isIOS && messageId != null && messageId.isNotEmpty) {
+    if (!_handledIOSNotificationOpenIds.add(messageId)) return;
+    if (_handledIOSNotificationOpenIds.length > 100) {
+      _handledIOSNotificationOpenIds.remove(_handledIOSNotificationOpenIds.first);
+    }
+  }
+  handleNotificationClick(data);
+}
+
 void handleNotificationClick(Map<String, dynamic> data) {
   print("🔔 [Notification Click] Type: ${data['type']}");
 
@@ -665,7 +678,13 @@ void main() async {
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
 
   const AndroidInitializationSettings initializationSettingsAndroid = AndroidInitializationSettings('@mipmap/ic_launcher');
-  const DarwinInitializationSettings initializationSettingsIOS = DarwinInitializationSettings();
+  // Request iOS permissions after a scene and the first frame exist.
+  // requestSecondaryPermissions() already owns the user-facing permission flow.
+  const DarwinInitializationSettings initializationSettingsIOS = DarwinInitializationSettings(
+    requestAlertPermission: false,
+    requestBadgePermission: false,
+    requestSoundPermission: false,
+  );
   const InitializationSettings initializationSettings = InitializationSettings(
     android: initializationSettingsAndroid,
     iOS: initializationSettingsIOS,
@@ -726,7 +745,7 @@ void main() async {
 
   FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
     print("🔔 [Message Opened] Data: ${message.data}");
-    handleNotificationClick(message.data);
+    _handleNotificationOpen(message.data, message.messageId);
   });
 
   await actions.connected();
@@ -791,7 +810,7 @@ class _MyAppState extends State<MyApp> {
         final message = await FirebaseMessaging.instance.getInitialMessage();
         if (message != null) {
           print("🚀 [App Launch] من إشعار");
-          handleNotificationClick(message.data);
+          _handleNotificationOpen(message.data, message.messageId);
         }
       } catch (error) {
         print('⚠️ Initial notification check failed: $error');
@@ -817,6 +836,25 @@ class _MyAppState extends State<MyApp> {
   Future<void> _checkTerminatedCall() async {
     try {
       dynamic calls = await FlutterCallkitIncoming.activeCalls();
+      if (Platform.isIOS) {
+        // With a background-started engine, a ringing call may already exist
+        // before the scene is attached. Never connect LiveKit before acceptance.
+        if (activeCallNotifier.value != null || calls is! List) return;
+        for (final call in calls) {
+          if (call is! Map ||
+              (call['isAccepted'] != true && call['accepted'] != true)) continue;
+          final normalized = normalizeNativeCallPayload(Map<String, dynamic>.from(call));
+          if (_payloadValueIsBlank(normalized['room_name']) ||
+              _payloadValueIsBlank(normalized['token'])) continue;
+          final id = normalized['id']?.toString() ?? '';
+          if (id.isNotEmpty && !_handledNativeCallIds.add(id)) return;
+          _lastIncomingCallData = normalized;
+          nativeEndedCallId.value = null;
+          activeCallNotifier.value = normalized;
+          return;
+        }
+        return;
+      }
       if (calls is List && calls.isNotEmpty) {
         print("🚀 [App Launch] مكالمة نشطة موجودة!");
         var firstCall = calls.first;
@@ -871,6 +909,13 @@ class _MyAppState extends State<MyApp> {
 
         print("🍏 [Native iOS Call] event=$event");
         print("🍏 [Native iOS Call] payload=$payload");
+
+        if (event == 'notification_open') {
+          final messageId = (payload['gcm.message_id'] ??
+              payload['google.message_id'])?.toString();
+          _handleNotificationOpen(payload, messageId);
+          return;
+        }
 
         // ======================= حدث "incoming" =======================
         if (event == 'incoming') {
@@ -950,7 +995,18 @@ class _MyAppState extends State<MyApp> {
       }
     });
 
+    // Signal readiness only after the MethodChannel handler is installed.
+    // Legacy native versions safely fall back to the existing pending-call path.
+    unawaited(_markNativeCallListenerReady());
     _checkPendingNativeCall();
+  }
+
+  Future<void> _markNativeCallListenerReady() async {
+    try {
+      await _nativeCallChannel.invokeMethod<bool>('callListenerReady');
+    } catch (error) {
+      debugPrint('Native call listener readiness: $error');
+    }
   }
 
   // =======================================================================
