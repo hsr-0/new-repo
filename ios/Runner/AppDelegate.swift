@@ -15,6 +15,67 @@ import UserNotifications
 
     var voipRegistry: PKPushRegistry?
 
+    // One process-owned engine: PushKit can start Runner without a UI scene.
+    // Register the CallKit plugin before PushKit delivers the first incoming call.
+    // The same engine is attached to the UIWindowScene when the user opens the app.
+    let beyteiEngine = FlutterEngine(name: "beytei.customer", project: nil, allowHeadlessExecution: true)
+    private var engineStarted = false
+    private var nativeCallChannel: FlutterMethodChannel?
+    private var diagnosticChannel: FlutterMethodChannel?
+    private var flutterListenerReady = false
+    private var pendingFlutterEvents: [[String: Any]] = []
+
+    private func startFlutterEngine() -> Bool {
+        if engineStarted { return true }
+        guard beyteiEngine.run() else {
+            writeLog("❌ Flutter engine could not start")
+            return false
+        }
+        GeneratedPluginRegistrant.register(with: beyteiEngine)
+        installFlutterChannels(messenger: beyteiEngine.binaryMessenger)
+        engineStarted = true
+        return true
+    }
+
+    func makeFlutterController() -> FlutterViewController? {
+        guard startFlutterEngine() else { return nil }
+        return FlutterViewController(engine: beyteiEngine, nibName: nil, bundle: nil)
+    }
+
+    // Scene startup may precede Dart's listener. Preserve events until Dart
+    // explicitly acknowledges that its handler is installed.
+    private func emitFlutterEvent(_ event: String, data: [String: Any]) {
+        let message: [String: Any] = ["event": event, "payload": data]
+        guard flutterListenerReady, let channel = nativeCallChannel else {
+            pendingFlutterEvents.append(message)
+            return
+        }
+        channel.invokeMethod("onCallEvent", arguments: message)
+    }
+
+    private func flushFlutterEvents() {
+        guard flutterListenerReady, let channel = nativeCallChannel else { return }
+        let pending = pendingFlutterEvents
+        pendingFlutterEvents.removeAll()
+        for message in pending {
+            channel.invokeMethod("onCallEvent", arguments: message)
+        }
+    }
+
+    // Older Firebase Messaging versions may not read UIScene connectionOptions
+    // when a push opens a terminated app. Dart deduplicates against FCM callbacks.
+    func captureSceneNotification(_ response: UNNotificationResponse?) {
+        guard let response = response,
+              response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
+        let payload = response.notification.request.content.userInfo
+        guard payload["gcm.message_id"] != nil || payload["google.message_id"] != nil else { return }
+        var data: [String: Any] = [:]
+        for (key, value) in payload {
+            if let key = key as? String { data[key] = value }
+        }
+        emitFlutterEvent("notification_open", data: data)
+    }
+
     private var pushKitReceivedCount = 0
     private var lastPushKitPayload: [String: Any]?
     private var callKitShownCount = 0
@@ -115,87 +176,107 @@ import UserNotifications
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
 
-        FirebaseApp.configure()
-        GeneratedPluginRegistrant.register(with: self)
+        // Firebase is process-level, not scene-level. Avoid configuring twice.
+        if FirebaseApp.app() == nil { FirebaseApp.configure() }
 
-        // ===================================================================
-        // ⚠️⚠️⚠️ ملاحظة حاسمة: لا نُهيّئ CXProvider هنا أبداً
-        // المكتبة flutter_callkit_incoming تُدير CXProvider بنفسها
-        // إنشاء CXProvider إضافي = تعارض = iOS يتجاهلنا = Crash
-        // ===================================================================
+        // Set the delegate before launch returns. FlutterAppDelegate forwards
+        // notification callbacks to the registered plugins.
+        UNUserNotificationCenter.current().delegate = self
 
-        // قناة التشخيص
-        if let controller = window?.rootViewController as? FlutterViewController {
-            let diagnosticChannel = FlutterMethodChannel(
-                name: "beytei_deep_debugger",
-                binaryMessenger: controller.binaryMessenger
-            )
+        guard startFlutterEngine() else { return false }
 
-            diagnosticChannel.setMethodCallHandler({ [weak self] (call: FlutterMethodCall, result: @escaping FlutterResult) -> Void in
-                guard let self = self else { return }
+        // Keep exactly one CallKit provider (the plugin's shared instance).
+        // PushKit must be registered at process launch, including background launches.
+        let registry = PKPushRegistry(queue: .main)
+        registry.delegate = self
+        self.voipRegistry = registry
+        registry.desiredPushTypes = [.voIP]
 
-                switch call.method {
-                case "getLogs":
-                    let logs = UserDefaults.standard.stringArray(forKey: "ios_debug_logs") ?? []
-                    let token = UserDefaults.standard.string(forKey: "flutter.voip_token") ?? "❌ لا يوجد"
-                    result(["logs": logs.joined(separator: "\n\n"), "token": token])
-
-                case "runFullDiagnostics":
-                    let serverUrl = call.arguments as? String ?? ""
-                    let report = self.collectFullDiagnosticReport()
-                    self.sendDiagnosticToServer(report: report, serverUrl: serverUrl) { success, response in
-                        result(["success": success, "report": report, "serverResponse": response ?? ""])
-                    }
-
-                case "testLocalCallKit":
-                    self.testLocalCallKit(result: result)
-
-                case "checkPermissions":
-                    result(self.checkAllPermissions())
-
-                case "getPushKitStatus":
-                    let status: [String: Any] = [
-                        "receivedCount": self.pushKitReceivedCount,
-                        "callKitShownCount": self.callKitShownCount,
-                        "lastPayload": self.lastPushKitPayload ?? [:],
-                        "lastError": self.lastError ?? "لا يوجد خطأ",
-                        "voipToken": UserDefaults.standard.string(forKey: "flutter.voip_token") ?? "❌ مفقود"
-                    ]
-                    result(status)
-
-                case "endNativeCall":
-                    if let args = call.arguments as? [String: Any],
-                       let callId = args["callId"] as? String,
-                       !callId.isEmpty {
-                        result(self.endSpecificCall(uuid: callId, reason: "Flutter hangup or cancel"))
-                    } else {
-                        result(FlutterError(code: "missing_call_id", message: "callId required", details: nil))
-                    }
-
-
-                default:
-                    result(FlutterMethodNotImplemented)
-                }
-            })
-        }
-
-        // تهيئة PushKit
-        self.voipRegistry = PKPushRegistry(queue: .main)
-        self.voipRegistry?.delegate = self
-        self.voipRegistry?.desiredPushTypes = [.voIP]
-
-        writeLog("🚀 التطبيق بدأ - باستخدام flutter_callkit_incoming فقط (بدون CXProvider مزدوج)")
+        writeLog("🚀 UIScene-ready Flutter engine and PushKit initialized")
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
     }
 
-    override func application(
-        _ application: UIApplication,
-        didReceiveRemoteNotification userInfo: [AnyHashable : Any],
-        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
-    ) {
-        Messaging.messaging().appDidReceiveMessage(userInfo)
-        completionHandler(.newData)
+    // Register channels on the engine messenger, never on AppDelegate.window.
+    private func installFlutterChannels(messenger: FlutterBinaryMessenger) {
+        let callChannel = FlutterMethodChannel(
+            name: "beytei_native_call",
+            binaryMessenger: messenger
+        )
+        nativeCallChannel = callChannel
+        callChannel.setMethodCallHandler { [weak self] call, result in
+            guard let self = self else {
+                result(FlutterError(code: "unavailable", message: "App delegate unavailable", details: nil))
+                return
+            }
+            switch call.method {
+            case "callListenerReady":
+                self.flutterListenerReady = true
+                result(true)
+                self.flushFlutterEvents()
+            case "endNativeCall":
+                self.handleEndNativeCall(call, result: result)
+            default:
+                result(FlutterMethodNotImplemented)
+            }
+        }
+
+        let debugChannel = FlutterMethodChannel(
+            name: "beytei_deep_debugger",
+            binaryMessenger: messenger
+        )
+        diagnosticChannel = debugChannel
+        debugChannel.setMethodCallHandler { [weak self] call, result in
+            guard let self = self else {
+                result(FlutterError(code: "unavailable", message: "App delegate unavailable", details: nil))
+                return
+            }
+            switch call.method {
+            case "getLogs":
+                let logs = UserDefaults.standard.stringArray(forKey: "ios_debug_logs") ?? []
+                let token = UserDefaults.standard.string(forKey: "flutter.voip_token") ?? "❌ لا يوجد"
+                result(["logs": logs.joined(separator: "\n\n"), "token": token])
+            case "runFullDiagnostics":
+                let serverUrl = call.arguments as? String ?? ""
+                let report = self.collectFullDiagnosticReport()
+                self.sendDiagnosticToServer(report: report, serverUrl: serverUrl) { success, response in
+                    DispatchQueue.main.async {
+                        result(["success": success, "report": report, "serverResponse": response ?? ""])
+                    }
+                }
+            case "testLocalCallKit":
+                self.testLocalCallKit(result: result)
+            case "checkPermissions":
+                result(self.checkAllPermissions())
+            case "getPushKitStatus":
+                result([
+                    "receivedCount": self.pushKitReceivedCount,
+                    "callKitShownCount": self.callKitShownCount,
+                    "lastPayload": self.lastPushKitPayload ?? [:],
+                    "lastError": self.lastError ?? "لا يوجد خطأ",
+                    "voipToken": UserDefaults.standard.string(forKey: "flutter.voip_token") ?? "❌ مفقود"
+                ] as [String: Any])
+            case "endNativeCall":
+                // Backward compatibility with existing diagnostic callers.
+                self.handleEndNativeCall(call, result: result)
+            default:
+                result(FlutterMethodNotImplemented)
+            }
+        }
     }
+
+    private func handleEndNativeCall(_ call: FlutterMethodCall, result: FlutterResult) {
+        guard let args = call.arguments as? [String: Any],
+              let callId = args["callId"] as? String,
+              !callId.isEmpty else {
+            result(FlutterError(code: "missing_call_id", message: "callId required", details: nil))
+            return
+        }
+        result(endSpecificCall(uuid: callId, reason: "Flutter hangup or cancel"))
+    }
+
+    // FCM/APNs delegate methods intentionally use FlutterAppDelegate's
+    // implementations. Firebase swizzling is enabled in Info.plist; manually
+    // completing remote notifications here would bypass the FlutterFire plugin.
 
     // =======================================================================
     // 🔬 التقرير التشخيصي
@@ -385,68 +466,15 @@ import UserNotifications
     // 📢 إعلام Flutter
     // =======================================================================
     func notifyFlutterIncomingCall(data: [String: Any]) {
-        var flutterVC: FlutterViewController? = nil
-
-        if let vc = window?.rootViewController as? FlutterViewController {
-            flutterVC = vc
-        } else if let nav = window?.rootViewController as? UINavigationController {
-            flutterVC = nav.topViewController as? FlutterViewController
-        } else if let tab = window?.rootViewController as? UITabBarController {
-            flutterVC = tab.selectedViewController as? FlutterViewController
-        } else if let presented = window?.rootViewController?.presentedViewController as? FlutterViewController {
-            flutterVC = presented
-        }
-
-        guard let controller = flutterVC else {
-            writeLog("⚠️ لا يمكن إعلام Flutter")
-            return
-        }
-
-        let channel = FlutterMethodChannel(
-            name: "beytei_native_call",
-            binaryMessenger: controller.binaryMessenger
-        )
-
-        channel.invokeMethod("onCallEvent", arguments: [
-            "event": "incoming",
-            "payload": data
-        ]) { _ in }
-
-        writeLog("📢 تم إعلام Flutter")
+        emitFlutterEvent("incoming", data: data)
     }
 
     func notifyFlutterCallAccepted(data: [String: Any]) {
-        var flutterVC: FlutterViewController? = nil
-        if let vc = window?.rootViewController as? FlutterViewController { flutterVC = vc }
-        else if let nav = window?.rootViewController as? UINavigationController { flutterVC = nav.topViewController as? FlutterViewController }
-        else if let tab = window?.rootViewController as? UITabBarController { flutterVC = tab.selectedViewController as? FlutterViewController }
-
-        guard let controller = flutterVC else { return }
-
-        let channel = FlutterMethodChannel(
-            name: "beytei_native_call",
-            binaryMessenger: controller.binaryMessenger
-        )
-        channel.invokeMethod("onCallEvent", arguments: ["event": "accept", "payload": data]) { _ in }
+        emitFlutterEvent("accept", data: data)
     }
 
     func notifyFlutterCallEnded(data: [String: Any]) {
-        var flutterVC: FlutterViewController? = nil
-        if let vc = window?.rootViewController as? FlutterViewController { flutterVC = vc }
-        else if let nav = window?.rootViewController as? UINavigationController { flutterVC = nav.topViewController as? FlutterViewController }
-        else if let tab = window?.rootViewController as? UITabBarController { flutterVC = tab.selectedViewController as? FlutterViewController }
-        else if let presented = window?.rootViewController?.presentedViewController as? FlutterViewController { flutterVC = presented }
-
-        guard let controller = flutterVC else {
-            writeLog("⚠️ تعذر إرسال حدث إنهاء المكالمة إلى Flutter؛ لا توجد FlutterViewController")
-            return
-        }
-
-        let channel = FlutterMethodChannel(
-            name: "beytei_native_call",
-            binaryMessenger: controller.binaryMessenger
-        )
-        channel.invokeMethod("onCallEvent", arguments: ["event": "end", "payload": data]) { _ in }
+        emitFlutterEvent("end", data: data)
     }
 
     // MARK: - CallkitIncomingAppDelegate callbacks
@@ -682,5 +710,49 @@ extension AppDelegate: PKPushRegistryDelegate {
         UserDefaults.standard.removeObject(forKey: "flutter.voip_token")
         SwiftFlutterCallkitIncomingPlugin.sharedInstance?.setDevicePushTokenVoIP("")
         writeLog("⚠️ تم إبطال توكن VoIP")
+    }
+}
+
+// MARK: - UIScene lifecycle
+// UIKit owns the window. Keep FlutterSceneDelegate's forwarding for plugin
+// lifecycle, URL schemes (Google/Facebook), universal links and notifications.
+// No second engine or storyboard-created FlutterViewController is needed.
+final class BeyteiSceneDelegate: FlutterSceneDelegate {
+    override func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene,
+              let appDelegate = UIApplication.shared.delegate as? AppDelegate,
+              let controller = appDelegate.makeFlutterController() else {
+            return
+        }
+
+        let sceneWindow = UIWindow(windowScene: windowScene)
+        sceneWindow.rootViewController = controller
+        window = sceneWindow
+
+        // Capture the notification before the first Flutter frame. The normal
+        // plugin callbacks are still forwarded by super.
+        appDelegate.captureSceneNotification(connectionOptions.notificationResponse)
+        super.scene(scene, willConnectTo: session, options: connectionOptions)
+
+        // Compatibility alias for older plugins that still read delegate.window.
+        // The scene remains the owner; do not set this before super.scene().
+        appDelegate.window = sceneWindow
+        sceneWindow.makeKeyAndVisible()
+    }
+
+    override func sceneDidDisconnect(_ scene: UIScene) {
+        super.sceneDidDisconnect(scene)
+        if let appDelegate = UIApplication.shared.delegate as? AppDelegate,
+           appDelegate.window === window {
+            appDelegate.window = nil
+        }
+        // Release only the scene UI. The process-owned engine and CallKit
+        // continue to run for background notifications and calls.
+        window?.rootViewController = nil
+        window = nil
     }
 }
