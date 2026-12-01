@@ -112,14 +112,33 @@
     <key>UIApplicationSupportsIndirectInputEvents</key>
     <true/>
     <key>FirebaseAppDelegateProxyEnabled</key>
-    <false/>
+    <true/>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
 
     <key>UILaunchStoryboardName</key>
     <string>LaunchScreen</string>
-    <key>UIMainStoryboardFile</key>
-    <string>Main</string>
+    <!-- The scene attaches the single process-owned Flutter engine.
+         Do not instantiate another engine from Main.storyboard. -->
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneClassName</key>
+                    <string>UIWindowScene</string>
+                    <key>UISceneConfigurationName</key>
+                    <string>Beytei</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>$(PRODUCT_MODULE_NAME).BeyteiSceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
 
     <key>UISupportedInterfaceOrientations</key>
     <array>
