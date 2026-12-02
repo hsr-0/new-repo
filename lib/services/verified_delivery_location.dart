@@ -356,7 +356,12 @@ class DeliveryLocationUi {
       } else {
         var permission = await Geolocator.checkPermission();
         if (permission == LocationPermission.denied && requestPermission) {
-          permission = await Geolocator.requestPermission();
+          final prefs = await SharedPreferences.getInstance();
+          const askedKey = 'beytei_location_prompted_once_v2';
+          if (prefs.getBool(askedKey) != true) {
+            await prefs.setBool(askedKey, true);
+            permission = await Geolocator.requestPermission();
+          }
         }
         if (!DeliveryLocationSession.hasPermission(permission)) {
           message = 'لم تسمح لمنصة بيتي باستخدام الموقع. افتح الإعدادات واختر السماح أثناء استخدام التطبيق، أو حدد عنوانك يدوياً.';

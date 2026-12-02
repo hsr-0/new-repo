@@ -10544,7 +10544,6 @@ class _MapLocationPickerState extends State<MapLocationPicker>
 
       if (areaId != null && [84, 85, 42, 36].contains(areaId)) {
         _moveToCity(areaId);
-        _tryAutoDetectLocation(isUserInitiated: false);
       } else {
         _showCitySelectionDialog();
       }
@@ -10665,9 +10664,6 @@ class _MapLocationPickerState extends State<MapLocationPicker>
     await prefs.setString('selectedAreaName', areaName);
 
     _moveToCity(areaId);
-
-    await Future.delayed(const Duration(milliseconds: 500));
-    _tryAutoDetectLocation(isUserInitiated: false);
   }
 
   Future<void> _tryAutoDetectLocation({
@@ -15007,8 +15003,10 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
       await DeliveryLocationSession.load();
       if (!mounted || request != _quoteRequestId) return;
       var fix = DeliveryLocationSession.selected;
-      if (fix == null || !fix.isUsableAt(DateTime.now())) {
-        final fresh = await DeliveryLocationSession.measure(force: true);
+      if (fix == null || !fix.isManual) {
+        final age = fix == null ? null : DateTime.now().difference(fix.capturedAt);
+        final fresh = await DeliveryLocationSession.measure(
+          force: age == null || age.isNegative || age > const Duration(seconds: 15));
         if (!mounted || request != _quoteRequestId) return;
         final active = DeliveryLocationSession.selected;
         if (active?.isManual == true) {
@@ -17738,6 +17736,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     final effectiveDeliveryDiscount = expiredDeliveryQuote ? 0.0 : _deliveryDiscountAmount;
     final originalDeliveryForPromo=_originalDeliveryFee>0?_originalDeliveryFee:
     (_deliveryFee>0?_deliveryFee:0.0);
+    final deliveryQuoteReady = _capturedPosition != null &&
+        _deliveryFee >= 0 && !_isCalculatingFees;
     final feeShownToCustomer=jointPromotion==null?(effectiveDeliveryFee>0?effectiveDeliveryFee:0.0):
     (jointPromotion.freeDelivery?0.0:originalDeliveryForPromo);
 
@@ -18015,7 +18015,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                 if (couponDiscount > 0) _buildSummaryRow("الخصم (البروموكود):", -couponDiscount, isDiscount: true),
                 if (premiumDiscount > 0) _buildSummaryRow("خصم العرض المميز 🔥:", -premiumDiscount, isDiscount: true),
                 if (jointFoodDiscount>0) _buildSummaryRow('خصم العرض:',-jointFoodDiscount,isDiscount:true),
-                if (jointPromotion?.freeDelivery==true) _buildSummaryRow('خصم التوصيل:',
+                if (deliveryQuoteReady && jointPromotion?.freeDelivery==true) _buildSummaryRow('خصم التوصيل:',
                     -originalDeliveryForPromo,isDiscount:true),
 
                 // عرض خصم الصندوق
@@ -18052,11 +18052,21 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                   const Text("بيبسي مجاني 🎁", style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.green)),
                 ])),
 
-                _buildSummaryRow('رسوم التوصيل:', jointPromotion==null?effectiveDeliveryFee:originalDeliveryForPromo,
-                    isLoading:_isCalculatingFees),
+                if (_isCalculatingFees)
+                  _buildSummaryRow('رسوم التوصيل:', 0, isLoading: true)
+                else if (!deliveryQuoteReady)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 5),
+                    child: Row(children: [
+                      Expanded(child: Text('رسوم التوصيل:')),
+                      Text('تحدد بعد اختيار العنوان', style: TextStyle(color: Colors.orange)),
+                    ]),
+                  )
+                else
+                  _buildSummaryRow('رسوم التوصيل:', jointPromotion==null?effectiveDeliveryFee:originalDeliveryForPromo),
 
                 // 🔥 عرض تفاصيل خصم التوصيل (السعر الأصلي مشطوب + قيمة الخصم)
-                if (jointPromotion==null && _hasDeliveryDiscount && effectiveDeliveryDiscount > 0) ...[
+                if (deliveryQuoteReady && jointPromotion==null && _hasDeliveryDiscount && effectiveDeliveryDiscount > 0) ...[
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 4.0),
                     child: Row(
@@ -18071,9 +18081,13 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                   _buildSummaryRow("  🚚 خصم التوصيل:", -effectiveDeliveryDiscount, isDiscount: true),
                 ],
 
-                if (_serviceFee > 0) _buildSummaryRow("رسوم الخدمة:", _serviceFee),
+                if (deliveryQuoteReady && _serviceFee > 0) _buildSummaryRow("رسوم الخدمة:", _serviceFee),
                 const Divider(height: 20, thickness: 1),
-                _buildSummaryRow("الإجمالي الكلي:", grandTotal, isTotal: true, isLoading: _isCalculatingFees),
+                if (deliveryQuoteReady || _isCalculatingFees)
+                  _buildSummaryRow("الإجمالي الكلي:", grandTotal, isTotal: true, isLoading: _isCalculatingFees)
+                else
+                  const Text('سيظهر الإجمالي النهائي بعد تحديد عنوان التوصيل.',
+                    style: TextStyle(color: Colors.black54, fontWeight: FontWeight.w500)),
               ]),
             ),
             const SizedBox(height: 30),
