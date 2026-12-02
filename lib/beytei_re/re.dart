@@ -6018,7 +6018,7 @@ class CartProvider with ChangeNotifier {
       final at = int.tryParse(decoded['saved_ms'].toString());
       if (at == null || DateTime.now().millisecondsSinceEpoch - at > const Duration(hours: 24).inMilliseconds ||
           at > DateTime.now().millisecondsSinceEpoch) return;
-      if (_growthDisposed || rev != _growthCartRevision || _items.isNotEmpty || _draftKey(area) != key) return;
+      if (_growthDisposed || rev != _growthCartRevision || _items.isNotEmpty || _draftKey(area) != key || prefs.getInt('selectedAreaId') != area) return;
       _growthDraft = Map<String,dynamic>.from(decoded);
       notifyListeners();
     } catch (_) {}
@@ -6051,7 +6051,7 @@ class CartProvider with ChangeNotifier {
         final key = _draftKey(area);
         if (key == null || fb_auth.FirebaseAuth.instance.currentUser?.uid != uid) return;
         final ok = encoded == null ? await prefs.remove(key) : await prefs.setString(key,encoded);
-        if (ok && safeDraft != null && !_growthDisposed && rev == _growthCartRevision &&
+        if (ok && safeDraft != null && !(safeDraft['items'] as List).any((item) => item['needs_note'] == true) && !_growthDisposed && rev == _growthCartRevision &&
             _items.isNotEmpty && fb_auth.FirebaseAuth.instance.currentUser?.uid == uid) {
           BeyteiGrowth.instance.record('cart_snapshot_saved', restaurantId: _items.first.categoryId, cartCount: cartCount);
         }
@@ -6126,7 +6126,7 @@ class CartProvider with ChangeNotifier {
           if(ids.isNotEmpty)selected.add({'group_id':gid,'option_ids':ids});
         }
         if(chosen.isNotEmpty||raw['needs_note']==true)throw StateError('reselect');
-        if(managedWeight!=null&&(managedWeight-weight).abs()>0.00001)throw StateError('weight changed');
+        if(managedWeight!=null&&(managedWeight!-weight).abs()>0.00001)throw StateError('weight changed');
         restored.add(item.copyWith(quantity:qty,selectedWeight:managedWeight??weight,selectedMenuOptions:selected));
       }
       if(restored.isEmpty)throw StateError('empty');
@@ -6381,6 +6381,7 @@ class CartProvider with ChangeNotifier {
   }
 
   void _trackCart({bool hadItems = true}) {
+    if (_items.isEmpty && !hadItems) return;
     BeyteiGrowth.instance.record(_items.isEmpty ? 'cart_cleared' : 'cart_updated',
       restaurantId: _items.isEmpty ? null : _items.first.categoryId,
       cartCount: cartCount);
