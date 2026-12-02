@@ -1,3 +1,5 @@
+import '../beytei_growth/growth_tracking.dart';
+import '../beytei_growth/growth_panel.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -6213,6 +6215,12 @@ class CartProvider with ChangeNotifier {
     }
   }
 
+  void _trackCart() {
+    BeyteiGrowth.instance.record(_items.isEmpty ? 'cart_cleared' : 'cart_updated',
+      restaurantId: _items.isEmpty ? null : _items.first.categoryId,
+      cartCount: cartCount);
+  }
+
   void _performAddToCart(FoodItem foodItem, int quantity, BuildContext context) {
     final existingIndex = _items.indexWhere((item) => _sameLine(item, foodItem));
 
@@ -6223,12 +6231,13 @@ class CartProvider with ChangeNotifier {
       _items.add(foodItem);
     }
     notifyListeners();
+    _trackCart();
     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("تمت الإضافة للسلة 🛒"), backgroundColor: Colors.green, duration: Duration(seconds: 1)));
   }
 
   void incrementQuantity(FoodItem foodItem) {
     final itemIndex = _items.indexWhere((item) => _sameLine(item, foodItem));
-    if (itemIndex != -1) { _items[itemIndex].quantity++; notifyListeners(); }
+    if (itemIndex != -1) { _items[itemIndex].quantity++; notifyListeners(); _trackCart(); }
   }
 
   void decrementQuantity(FoodItem foodItem) {
@@ -6238,6 +6247,7 @@ class CartProvider with ChangeNotifier {
       else _items.removeAt(itemIndex);
       if (_items.isEmpty) DeliveryLocationSession.releasePriceLock();
       notifyListeners();
+      _trackCart();
     }
   }
 
@@ -6247,6 +6257,7 @@ class CartProvider with ChangeNotifier {
     removeCoupon();
     removeBoxReward(); // 🔥 الجديد: مسح خصم الصندوق عند تفريغ السلة
     notifyListeners();
+    _trackCart();
   }
 }
 
@@ -6267,6 +6278,7 @@ class _FoodItemBottomSheetState extends State<FoodItemBottomSheet> {
   @override void initState() {
     super.initState();
     quantity=widget.initialQuantity.clamp(1, 99);
+    BeyteiGrowth.instance.record('product_view', restaurantId: widget.foodItem.categoryId, productId: widget.foodItem.id);
   }
   double _currentWeight = 1.0;
   final TextEditingController _noteController = TextEditingController();
@@ -7653,6 +7665,7 @@ class ApiService {
             }
           }
         }
+        BeyteiGrowth.instance.orderSubmitted(createdOrder.id, checkoutSessionId);
         await OrderHistoryService().saveOrder(createdOrder);
         return createdOrder;
       } else if (const [400, 409, 422, 503].contains(response.statusCode)) {
@@ -10706,6 +10719,7 @@ class _MapLocationPickerState extends State<MapLocationPicker>
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('selectedAreaId', areaId);
     await prefs.setString('selectedAreaName', areaName);
+    BeyteiGrowth.instance.record('area_selected', areaId: areaId);
 
     _moveToCity(areaId);
   }
@@ -13364,6 +13378,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         child: _buildModernSearchBar(),
                       ),
                     ),
+                    const SliverToBoxAdapter(child: BeyteiGrowthTile()),
 
                     SliverPersistentHeader(
                       pinned: true,
@@ -13981,6 +13996,7 @@ class _SelectLocationScreenState extends State<SelectLocationScreen> {
     // 3. حفظ البيانات الجديدة
     await prefs.setInt('selectedAreaId', areaId);
     await prefs.setString('selectedAreaName', areaName);
+    BeyteiGrowth.instance.record('area_selected', areaId: areaId);
 
     // 4. تسجيل التوكن في الباك إند
     AuthService().registerDeviceToken(areaId: areaId);
@@ -14910,6 +14926,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _scrollController.addListener(_onScroll);
     BeyteiMenuCacheEvents.menuChangeSequence.addListener(_handleMenuUpdated);
+    BeyteiGrowth.instance.record('restaurant_view', restaurantId: widget.restaurant.id);
     _menuLocationTimer = Timer.periodic(const Duration(minutes: 2), (_) {
       if (mounted && ModalRoute.of(context)?.isCurrent == true &&
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
@@ -16951,6 +16968,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     super.initState();
     _pulseController = AnimationController(vsync: this, duration: const Duration(milliseconds: 1000))..repeat(reverse: true);
     _couponController.text = widget.cart.appliedCoupon ?? '';
+    BeyteiGrowth.instance.record('checkout_started', restaurantId: widget.cart.items.isEmpty ? null : widget.cart.items.first.categoryId, cartCount: widget.cart.cartCount);
     WidgetsBinding.instance.addObserver(this);
     _loadDeliveryProfile();
     WidgetsBinding.instance.addPostFrameCallback((_) => _calculateInitialFees());
@@ -18193,6 +18211,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                     // restaurant/meal availability and prices using V3 server hooks.
                     // Do not re-download the full menu at checkout.
                     // 🚀 إرسال الطلب النهائي للسيرفر
+                    BeyteiGrowth.instance.record('order_submit_started', restaurantId: firstRestaurantId, cartCount: widget.cart.cartCount);
                     final createdOrder = await ApiService().submitOrder(
                       name: _nameController.text,
                       phone: _normalizePhone(_phoneController.text),
