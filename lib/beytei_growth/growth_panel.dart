@@ -13,7 +13,7 @@ class BeyteiGrowthTile extends StatelessWidget {
     return ValueListenableBuilder<int>(
       valueListenable:g.changes,
       builder:(context,_,child){
-        if(!g.ready)return const SizedBox.shrink();
+        if(!g.customerReady)return const SizedBox.shrink();
         return Card(
           margin:const EdgeInsets.fromLTRB(16,4,16,8),
           child:ListTile(
