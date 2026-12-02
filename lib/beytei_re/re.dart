@@ -4481,6 +4481,12 @@ Map<String, dynamic> _beyteiPrepareMenuPayload(Map<String, dynamic> request) {
   };
 }
 
+// BEYTEI_CHECKOUT_V1: backend IDs can arrive as numbers or numeric strings.
+List<int> _beyteiRestaurantIds(dynamic raw) => raw is List
+    ? raw.map((v) => int.tryParse(v.toString())).whereType<int>()
+        .where((v) => v > 0).toList(growable: false)
+    : const <int>[];
+
 class Order {
   final int id;
   final String status;
@@ -4528,15 +4534,32 @@ class Order {
     'address': address,
     'phone': phone,
     'line_items': lineItems.map((item) => item.toJson()).toList(),
+    'shipping_total': shippingTotal,
+    'destination_lat': destinationLat,
+    'destination_lng': destinationLng,
+    'driver_name': driverName,
+    'driver_phone': driverPhone,
     'discountAmount': discountAmount, // 🔥 حفظ الخصم محلياً
     'originalTotal': originalTotal,   // 🔥 حفظ الإجمالي الأصلي محلياً
   };
 
   factory Order.fromJson(Map<String, dynamic> json) {
-    final billing = json['billing'] as Map<String, dynamic>?;
-    final shipping = json['shipping'] as Map<String, dynamic>?;
+    final billing = json['billing'] is Map ? json['billing'] as Map : null;
+    final shipping = json['shipping'] is Map ? json['shipping'] as Map : null;
+    final orderId = int.tryParse(json['id']?.toString() ?? '');
+    if (orderId == null || orderId <= 0) {
+      throw const FormatException('Order ID missing or invalid');
+    }
+    final items = <LineItem>[];
+    final rawItems = json['line_items'];
+    if (rawItems is List) {
+      for (final item in rawItems.whereType<Map>()) {
+        try { items.add(LineItem.fromJson(Map<String, dynamic>.from(item))); }
+        catch (_) { /* A single malformed line must not hide a confirmed order. */ }
+      }
+    }
 
-    double discountAmount = 0.0;
+    double discountAmount = double.tryParse(json['discountAmount']?.toString() ?? '') ?? 0.0;
     double finalTotalFromMeta = 0.0;
 
     // 🔥 استخراج بيانات الخصم والإجمالي النهائي من الميتا (المرسلة عند إنشاء الطلب)
@@ -4551,29 +4574,31 @@ class Order {
       }
     }
 
-    String totalStr = json['total'].toString();
+    String totalStr = json['total']?.toString() ?? '0';
     double totalDouble = double.tryParse(totalStr) ?? 0.0;
 
     // استخدام الإجمالي النهائي من الميتا إذا كان موجوداً، وإلا نستخدم الإجمالي العادي
     double actualTotal = finalTotalFromMeta > 0 ? finalTotalFromMeta : totalDouble;
-    double originalTotalCalc = actualTotal + discountAmount;
+    double originalTotalCalc = double.tryParse(json['originalTotal']?.toString() ?? '')
+        ?? (actualTotal + discountAmount);
 
     return Order(
-      id: json['id'],
-      status: json['status'],
-      dateCreated: DateTime.parse(json['date_created']),
+      id: orderId,
+      status: json['status']?.toString() ?? 'unknown',
+      dateCreated: DateTime.tryParse(json['date_created']?.toString() ?? '')
+          ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
       total: actualTotal.toString(),
       discountAmount: discountAmount,
       originalTotal: originalTotalCalc,
-      customerName: json['customerName'] ?? '${billing?['first_name'] ?? ''} ${billing?['last_name'] ?? ''}'.trim(),
-      address: json['address'] ?? shipping?['address_1'] ?? billing?['address_1'] ?? 'N/A',
-      phone: json['phone'] ?? billing?['phone'] ?? 'N/A',
-      lineItems: (json['line_items'] as List).map((i) => LineItem.fromJson(i)).toList(),
-      destinationLat: json['destination_lat'],
-      destinationLng: json['destination_lng'],
-      shippingTotal: json['shipping_total'] ?? '0',
-      driverName: json['driver_name'],
-      driverPhone: json['driver_phone'],
+      customerName: json['customerName']?.toString() ?? '${billing?['first_name'] ?? ''} ${billing?['last_name'] ?? ''}'.trim(),
+      address: (json['address'] ?? shipping?['address_1'] ?? billing?['address_1'] ?? '').toString(),
+      phone: (json['phone'] ?? billing?['phone'] ?? '').toString(),
+      lineItems: items,
+      destinationLat: json['destination_lat']?.toString(),
+      destinationLng: json['destination_lng']?.toString(),
+      shippingTotal: json['shipping_total']?.toString() ?? '0',
+      driverName: json['driver_name']?.toString(),
+      driverPhone: json['driver_phone']?.toString(),
     );
   }
 
@@ -4814,7 +4839,7 @@ class PremiumCampaignProvider with ChangeNotifier {
   // 🔥 الدالة الجديدة: حساب الخصم الفعلي للمنتج بالتسلسل لمعرفة متى يتوقف الخصم
   double _getItemActualDiscount(FoodItem item, List<FoodItem> cartItems, int restaurantId) {
     if (config == null) return 0.0;
-    List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
+    List<int> included = _beyteiRestaurantIds(_config!['included_restaurants']);
     if (!included.contains(restaurantId)) return 0.0;
     if (item.hasIndividualSale) return 0.0; // لا خصم على المنتجات المخفضة أصلاً
 
@@ -4881,7 +4906,7 @@ class PremiumCampaignProvider with ChangeNotifier {
     if (item.hasIndividualSale) return {'has_discount': false, 'price': item.finalPrice};
     if (config == null) return {'has_discount': false, 'price': item.finalPrice};
 
-    List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
+    List<int> included = _beyteiRestaurantIds(_config!['included_restaurants']);
     if (!included.contains(restaurantId)) return {'has_discount': false, 'price': item.finalPrice};
 
     String type = _config!['discount_type'] ?? 'percent';
@@ -4943,7 +4968,7 @@ class PremiumCampaignProvider with ChangeNotifier {
   double calculateActualDiscount(List<FoodItem> cartItems, int restaurantId) {
     if (config == null) return 0.0;
 
-    List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
+    List<int> included = _beyteiRestaurantIds(_config!['included_restaurants']);
     if (!included.contains(restaurantId)) return 0.0;
 
     double minOrder = double.tryParse(_config!['min_order_value'].toString()) ?? 0;
@@ -4984,7 +5009,7 @@ class PremiumCampaignProvider with ChangeNotifier {
   Map<String, dynamic> getSmartUpsellData(List<FoodItem> cartItems, int restaurantId) {
     if (config == null) return {'show': false};
 
-    List<int> included = List<int>.from(_config!['included_restaurants'] ?? []);
+    List<int> included = _beyteiRestaurantIds(_config!['included_restaurants']);
     if (!included.contains(restaurantId)) return {'show': false};
 
     double minOrder = double.tryParse(_config!['min_order_value'].toString()) ?? 0;
@@ -5088,7 +5113,11 @@ class LineItem {
   final String total;
   LineItem({required this.name, required this.quantity, required this.total});
   Map<String, dynamic> toJson() => {'name': name, 'quantity': quantity, 'total': total};
-  factory LineItem.fromJson(Map<String, dynamic> json) => LineItem(name: json['name'], quantity: json['quantity'], total: json['total'].toString());
+  factory LineItem.fromJson(Map<String, dynamic> json) => LineItem(
+    name: json['name']?.toString() ?? '',
+    quantity: int.tryParse(json['quantity']?.toString() ?? '') ?? 0,
+    total: json['total']?.toString() ?? '',
+  );
 }
 class RestaurantRatingsDashboard {
   final double averageRating;
@@ -5483,26 +5512,41 @@ class CacheService {
 class OrderHistoryService {
   static const _key = 'order_history';
 
-  // 1. دالة حفظ طلب جديد (لأول مرة)
+  // A confirmed order remains visible for this session even if disk I/O fails.
+  static final Map<int, Order> _unsaved = <int, Order>{};
   Future<void> saveOrder(Order order) async {
-    final prefs = await SharedPreferences.getInstance();
-    final List<Order> orders = await getOrders();
-    // إزالة النسخة القديمة إن وجدت لتجنب التكرار
-    orders.removeWhere((o) => o.id == order.id);
-    orders.insert(0, order);
-    final String encodedData = json.encode(orders.map<Map<String, dynamic>>((o) => o.toJson()).toList());
-    await prefs.setString(_key, encodedData);
+    _unsaved[order.id] = order;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_key);
+      final decoded = raw == null ? <dynamic>[] : jsonDecode(raw);
+      if (decoded is! List) return; // preserve an unreadable existing history
+      final rows = List<dynamic>.from(decoded);
+      rows.removeWhere((e) => e is Map && e['id']?.toString() == order.id.toString());
+      rows.insert(0, order.toJson());
+      if (await prefs.setString(_key, jsonEncode(rows))) _unsaved.remove(order.id);
+    } catch (_) {
+      debugPrint('Confirmed order retained in memory; local history save failed.');
+    }
   }
 
-  // 2. دالة جلب كل الطلبات المخزنة
   Future<List<Order>> getOrders() async {
-    final prefs = await SharedPreferences.getInstance();
-    final String? ordersString = prefs.getString(_key);
-    if (ordersString != null) {
-      final List<dynamic> decodedData = json.decode(ordersString);
-      return decodedData.map<Order>((item) => Order.fromJson(item)).toList();
-    }
-    return [];
+    final result = <int, Order>{..._unsaved};
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_key);
+      final decoded = raw == null ? <dynamic>[] : jsonDecode(raw);
+      if (decoded is List) {
+        for (final row in decoded.whereType<Map>()) {
+          try {
+            final order = Order.fromJson(Map<String, dynamic>.from(row));
+            result.putIfAbsent(order.id, () => order);
+          } catch (_) { /* isolate corrupt legacy rows */ }
+        }
+      }
+    } catch (_) { /* display any confirmed in-memory orders */ }
+    return result.values.toList()
+      ..sort((a, b) => b.dateCreated.compareTo(a.dateCreated));
   }
 
   // Refresh the local history price ONLY after Laravel returns a confirmed
@@ -11414,6 +11458,16 @@ class MainScreen extends StatefulWidget {
 class _MainScreenState extends State<MainScreen> {
   final List<GlobalKey<NavigatorState>> _navigatorKeys = [GlobalKey<NavigatorState>(), GlobalKey<NavigatorState>(), GlobalKey<NavigatorState>(), GlobalKey<NavigatorState>()];
 
+  void showOrdersAfterCheckout() {
+    if (!mounted) return;
+    final navigation = context.read<NavigationProvider>();
+    final notifications = context.read<NotificationProvider>();
+    navigation.changeTab(2);
+    _navigatorKeys[2].currentState?.popUntil((route) => route.isFirst);
+    _navigatorKeys[3].currentState?.popUntil((route) => route.isFirst);
+    notifications.triggerRefresh();
+  }
+
   @override
   Widget build(BuildContext context) {
     final navProvider = Provider.of<NavigationProvider>(context);
@@ -13284,7 +13338,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 if (_activeMainCategory == 'offers') return false;
 
                 if (_activeMainCategory == 'premium') {
-                  final includedIds = List<int>.from(premiumProvider.config?['included_restaurants'] ?? []);
+                  final includedIds = _beyteiRestaurantIds(premiumProvider.config?['included_restaurants']);
                   return includedIds.isEmpty ? true : includedIds.contains(store.id);
                 }
 
@@ -15716,7 +15770,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
                 child: Consumer<PremiumCampaignProvider>(
                   builder: (context, premium, child) {
                     if (premium.config == null) return const SizedBox.shrink();
-                    final includedIds = List<int>.from(premium.config!['included_restaurants'] ?? []);
+                    final includedIds = _beyteiRestaurantIds(premium.config!['included_restaurants']);
                     if (!includedIds.contains(widget.restaurant.id)) return const SizedBox.shrink();
 
                     double discountValue = double.tryParse(premium.config!['discount_value'].toString()) ?? 0.0;
@@ -16816,6 +16870,11 @@ class _CartScreenState extends State<CartScreen> with SingleTickerProviderStateM
                     height: 55,
                     child: ElevatedButton(
                       onPressed: () {
+                        if (cart.items.isEmpty) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('السلة فارغة، أضف وجبة أولاً.')));
+                          return;
+                        }
                         Navigator.push(context, MaterialPageRoute(builder: (_) => CheckoutScreen(cart: cart)));
                       },
                       style: ElevatedButton.styleFrom(
@@ -17308,8 +17367,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     final config = premium.config;
     if (config == null) return false;
     final raw = config['included_restaurants'];
-    if (raw is! List || raw.isEmpty) return true;
-    return raw.any((r) => int.tryParse(r.toString()) == id);
+    if (raw == null) return true;
+    if (raw is! List) return false;
+    return raw.isEmpty || raw.any((r) => int.tryParse(r.toString()) == id);
   }
 
   Map<String, dynamic> _discountForDestination(PremiumCampaignProvider premium,
@@ -17746,8 +17806,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     bool hasFreeItem = false;
 
     if (premium.config != null) {
-      List<int> included = List<int>.from(premium.config!['included_restaurants'] ?? []);
-      if (included.isEmpty || included.contains(restaurantId)) {
+      if (_campaignIncludesRestaurant(premium, restaurantId)) {
         premiumDiscount = premium.calculateActualDiscount(widget.cart.items, restaurantId);
         String type = premium.config!['discount_type'] ?? 'percent';
 
@@ -18107,7 +18166,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                     _deliveryMessage('راجع نقطة الدلالة واضغط حفظ قبل تأكيد الطلب.', error: true);
                     return;
                   }
-                  if (_isEditingDeliveryProfile && !_formKey.currentState!.validate()) return;
+                  if (_isEditingDeliveryProfile && !(_formKey.currentState?.validate() ?? false)) return;
                   if (!await _confirmUnusualPhoneIfNeeded()) return;
                   if (!mounted || !await _verifyDestinationBeforeSubmit()) return;
                   if (_requiresLandmarkConfirmation || !mounted) return;
@@ -18172,35 +18231,34 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                       debugPrint('Checkout token could not be saved locally; order was created.');
                     }
 
-                    // ✅ تم إنشاء الطلب بنجاح: احفظ المراجع قبل إزالة شاشة الدفع.
-                    // لدى MainScreen أربعة Navigators مستقلة، والسلة هي التبويب 3.
-                    // لا تفتح التتبع داخل Navigator السلة؛ وإلا سيظهر الطلب القديم
-                    // عند الضغط على «عرض السلة» في المرات القادمة.
-                    final cartTabNavigator = Navigator.of(context);
-                    final appRootNavigator = Navigator.of(context, rootNavigator: true);
-                    final navigationProvider = Provider.of<NavigationProvider>(context, listen: false);
-                    final notificationProvider = Provider.of<NotificationProvider>(context, listen: false);
-
-                    // الاحتفاظ بجميع ميزات الصندوق والكوبونات وسعر التوصيل.
-                    widget.cart.removeBoxReward();
-                    wallet.clearBoxReward();
-                    widget.cart.clearCart();
-                    await prefs.remove(_checkoutQuoteKey);
-                    notificationProvider.triggerRefresh();
-
-                    // أعِد التبويب 3 إلى CartScreen وأزِل CheckoutScreen منه.
-                    // الطلب المكتمل سيبقى في سجل «طلباتي»؛ لا نحذف أي طلب من السيرفر.
-                    cartTabNavigator.popUntil((route) => route.isFirst);
-                    navigationProvider.changeTab(2);
-
-                    // افتح تتبع الطلب الجديد على Navigator الرئيسي فقط.
-                    // عند العودة من التتبع، سيعود الزبون إلى «طلباتي»؛
-                    // وعند الضغط على السلة ستظهر CartScreen الطبيعية.
-                    appRootNavigator.push(
-                      MaterialPageRoute(
-                        builder: (_) => OrderTrackingScreen(order: createdOrder),
-                      ),
-                    );
+                    // Confirmed Woo order: never create another order because local
+                    // cleanup, navigation or history refresh failed.
+                    if (!mounted) return;
+                    final main = context.findAncestorStateOfType<_MainScreenState>();
+                    final navigation = context.read<NavigationProvider>();
+                    final notifications = context.read<NotificationProvider>();
+                    final cartNavigator = Navigator.of(context);
+                    final messenger = ScaffoldMessenger.of(context);
+                    try {
+                      widget.cart.removeBoxReward();
+                      wallet.clearBoxReward();
+                      widget.cart.clearCart();
+                      await prefs.remove(_checkoutQuoteKey);
+                    } catch (_) {
+                      debugPrint('Confirmed order; local checkout cleanup incomplete.');
+                    }
+                    if (!mounted) return;
+                    messenger.showSnackBar(const SnackBar(
+                      content: Text('تم استلام طلبك بنجاح'),
+                      backgroundColor: Colors.green,
+                    ));
+                    if (main != null && main.mounted) {
+                      main.showOrdersAfterCheckout();
+                    } else {
+                      navigation.changeTab(2);
+                      notifications.triggerRefresh();
+                      cartNavigator.popUntil((route) => route.isFirst);
+                    }
                   } on _BeyteiPromotionException catch (e) {
                     if (mounted) {
                       // Woo rejected the order before insertion and released its reservation.
