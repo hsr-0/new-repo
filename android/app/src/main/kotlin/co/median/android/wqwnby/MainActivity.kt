@@ -7,6 +7,7 @@ import com.android.installreferrer.api.InstallReferrerClient
 import com.android.installreferrer.api.InstallReferrerStateListener
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity: FlutterFragmentActivity() {
@@ -14,6 +15,14 @@ class MainActivity: FlutterFragmentActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "beytei/growth")
             .setMethodCallHandler { call, result ->
+                if (call.method == "androidScopeId") {
+                    // Android's app-signing/user scoped ID; not IMEI or advertising ID.
+                    // Used only for first-party referral fraud checks, never attribution.
+                    val value = try { Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) }
+                        catch (_: Exception) { null }
+                    result.success(value)
+                    return@setMethodCallHandler
+                }
                 if (call.method != "installReferrer") {
                     result.notImplemented()
                     return@setMethodCallHandler
