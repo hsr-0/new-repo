@@ -5980,6 +5980,171 @@ class _LoyaltyChallengeWidgetState extends State<LoyaltyChallengeWidget> {
 }
 
 class CartProvider with ChangeNotifier {
+  // Growth pilot: a local draft, NOT cached prices or a reserved order.
+  // A restore is explicit and re-fetches the current menu; normal cart use
+  // never waits for storage, Firebase or Laravel.
+  static Future<void> _growthDraftWrites = Future<void>.value();
+  Map<String,dynamic>? _growthDraft;
+  int _growthCartRevision = 0;
+  bool _growthDisposed = false, _growthRestoring = false;
+  bool get hasGrowthDraft => BeyteiGrowth.enabled && _growthDraft != null && _items.isEmpty;
+  bool get growthRestoring => _growthRestoring;
+  CartProvider() {
+    if (BeyteiGrowth.enabled) unawaited(_loadGrowthDraft());
+  }
+
+  @override void dispose() {
+    _growthDisposed = true;
+    super.dispose();
+  }
+
+  String? _draftKey(int? area) {
+    final uid = fb_auth.FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null || area == null || area <= 0) return null;
+    return 'beytei_cart_draft_v1_${uid}_$area';
+  }
+  Future<void> _loadGrowthDraft() async {
+    final rev = _growthCartRevision;
+    try {
+      await _growthDraftWrites;
+      final prefs = await SharedPreferences.getInstance();
+      final area = prefs.getInt('selectedAreaId');
+      final key = _draftKey(area);
+      if (key == null) return;
+      final raw = prefs.getString(key);
+      if (raw == null) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map || decoded['items'] is! List) return;
+      final at = int.tryParse(decoded['saved_ms'].toString());
+      if (at == null || DateTime.now().millisecondsSinceEpoch - at > const Duration(hours: 24).inMilliseconds ||
+          at > DateTime.now().millisecondsSinceEpoch) return;
+      if (_growthDisposed || rev != _growthCartRevision || _items.isNotEmpty || _draftKey(area) != key) return;
+      _growthDraft = Map<String,dynamic>.from(decoded);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  void _saveGrowthDraft({required bool hadItems}) {
+    if (!BeyteiGrowth.enabled || _growthDisposed) return;
+    final uid = fb_auth.FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    final rev = ++_growthCartRevision;
+    if (_items.isEmpty && !hadItems) return; // don't erase a draft on an empty menu exit
+    final draft = _items.isEmpty ? null : <String,dynamic>{
+      'saved_ms': DateTime.now().millisecondsSinceEpoch,
+      'restaurant_id': _items.first.categoryId,
+      // Never persist prices, coupon balances, GPS, or private notes here.
+      'items': _items.take(60).map((item) => {
+        'id': item.id, 'quantity': item.quantity, 'weight': item.selectedWeight,
+        'unit': item.unitType, 'options': item.selectedMenuOptions,
+        'needs_note': item.customNote.trim().isNotEmpty,
+      }).toList(growable:false),
+    };
+    // Large carts remain fully usable but don't advertise a truncated draft.
+    final safeDraft = _items.length > 60 ? null : draft;
+    final encoded = safeDraft == null ? null : jsonEncode(safeDraft);
+    _growthDraft = safeDraft;
+    _growthDraftWrites = _growthDraftWrites.then((_) async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final area = prefs.getInt('selectedAreaId');
+        final key = _draftKey(area);
+        if (key == null || fb_auth.FirebaseAuth.instance.currentUser?.uid != uid) return;
+        final ok = encoded == null ? await prefs.remove(key) : await prefs.setString(key,encoded);
+        if (ok && safeDraft != null && !_growthDisposed && rev == _growthCartRevision &&
+            _items.isNotEmpty && fb_auth.FirebaseAuth.instance.currentUser?.uid == uid) {
+          BeyteiGrowth.instance.record('cart_snapshot_saved', restaurantId: _items.first.categoryId, cartCount: cartCount);
+        }
+      } catch (_) {}
+    });
+  }
+
+  Future<void> restoreGrowthDraft(BuildContext context) async {
+    if (!hasGrowthDraft || _growthRestoring || !context.mounted) return;
+    final draft = _growthDraft!;
+    final revision = _growthCartRevision;
+    final customer = context.read<CustomerProvider>();
+    final navigation = context.read<NavigationProvider>();
+    final messenger = ScaffoldMessenger.of(context);
+    final uid = fb_auth.FirebaseAuth.instance.currentUser?.uid;
+    _growthRestoring = true;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final area = prefs.getInt('selectedAreaId');
+      final key = _draftKey(area);
+      if (key == null || uid == null) throw StateError('identity');
+      final restaurant = int.tryParse(draft['restaurant_id'].toString()) ?? 0;
+      if (restaurant <= 0 || !customer.allRestaurants.any((r) => r.id == restaurant && r.isDeliverable)) {
+        throw StateError('restaurant');
+      }
+      // Only this user-initiated restore refreshes; regular menu caching is unchanged.
+      await customer.fetchMenuForRestaurant(restaurant,isRefresh:true,throwOnError:true);
+      if (!context.mounted || _growthDisposed || revision != _growthCartRevision ||
+          _items.isNotEmpty || prefs.getInt('selectedAreaId') != area ||
+          fb_auth.FirebaseAuth.instance.currentUser?.uid != uid) return;
+      if (customer.acceptingOrdersFor(restaurant) != true) throw StateError('closed');
+      final products = {for(final product in customer.menuItems[restaurant] ?? <FoodItem>[]) product.id:product};
+      final restored = <FoodItem>[];
+      for(final raw in (draft['items'] as List)){
+        if(raw is! Map)throw StateError('draft');
+        final id=int.tryParse(raw['id'].toString());
+        final item=products[id];
+        final qty=int.tryParse(raw['quantity'].toString())??0;
+        final weight=double.tryParse(raw['weight'].toString())??0;
+        if(item==null||!item.isProductAvailable||!item.isDeliverable||!item.stockAvailable||
+            !item.withinAvailabilityHours||qty<1||qty>999||!weight.isFinite||weight<=0||weight>100||
+            item.unitType!=raw['unit']) throw StateError('changed');
+        final selectedRaw=raw['options'];
+        if(selectedRaw is! List)throw StateError('options');
+        final chosen=<String,List<String>>{};
+        for(final v in selectedRaw){
+          if(v is! Map||v['option_ids'] is! List)throw StateError('options');
+          final gid=v['group_id']?.toString()??'';
+          if(gid.isEmpty||chosen.containsKey(gid))throw StateError('options');
+          final ids=(v['option_ids'] as List).map((e)=>e.toString()).toList();
+          if(ids.toSet().length!=ids.length)throw StateError('options');
+          chosen[gid]=ids;
+        }
+        final selected=<Map<String,dynamic>>[];
+        double? managedWeight;
+        for(final g in item.menuOptionGroups){
+          final gid=g['id'].toString();
+          final ids=chosen.remove(gid)??<String>[];
+          final minCount=int.tryParse(g['min_select']?.toString()??'')??(g['required']==true?1:0);
+          final maxCount=int.tryParse(g['max_select']?.toString()??'')??1;
+          final available=(g['options'] as List? ?? []).whereType<Map>().toList();
+          if(ids.length<minCount||ids.length>maxCount||ids.any((id)=>!available.any((o)=>o['id'].toString()==id)))
+            throw StateError('options changed');
+          final name=(g['name']??'').toString().toLowerCase();
+          if(g['kind']?.toString()=='weight'||name.contains('وزن')||name.contains('كيلو')||name.contains('weight')){
+            for(final o in available.where((o)=>ids.contains(o['id'].toString()))){
+              final kg=double.tryParse((o['weight_kg']??'').toString());
+              if(kg!=null&&kg>0&&kg<=100)managedWeight=kg;
+            }
+          }
+          if(ids.isNotEmpty)selected.add({'group_id':gid,'option_ids':ids});
+        }
+        if(chosen.isNotEmpty||raw['needs_note']==true)throw StateError('reselect');
+        if(managedWeight!=null&&(managedWeight-weight).abs()>0.00001)throw StateError('weight changed');
+        restored.add(item.copyWith(quantity:qty,selectedWeight:managedWeight??weight,selectedMenuOptions:selected));
+      }
+      if(restored.isEmpty)throw StateError('empty');
+      // Current catalog prices only. Existing Woo checkout still verifies the order.
+      DeliveryLocationSession.releasePriceLock();
+      removeCoupon(); removeBoxReward();
+      _items.addAll(restored);
+      _trackCart();
+      notifyListeners();
+      navigation.changeTab(3);
+      messenger.showSnackBar(const SnackBar(content:Text('تمت استعادة السلة بأسعار اليوم. راجع المنتجات قبل الطلب.')));
+    }catch(_){
+      if(context.mounted)messenger.showSnackBar(const SnackBar(content:Text('تعذر استعادة السلة؛ قد تكون الوجبات أو خياراتها تغيرت. اخترها من المطعم مجدداً.')));
+    }finally{
+      _growthRestoring=false;
+      if(!_growthDisposed)notifyListeners();
+    }
+  }
   int? _boxRewardId;  // 🔥 معرف الجائزة من الصندوق
   int? get boxRewardId => _boxRewardId;
   final List<FoodItem> _items = [];
@@ -6215,10 +6380,11 @@ class CartProvider with ChangeNotifier {
     }
   }
 
-  void _trackCart() {
+  void _trackCart({bool hadItems = true}) {
     BeyteiGrowth.instance.record(_items.isEmpty ? 'cart_cleared' : 'cart_updated',
       restaurantId: _items.isEmpty ? null : _items.first.categoryId,
       cartCount: cartCount);
+    _saveGrowthDraft(hadItems: hadItems);
   }
 
   void _performAddToCart(FoodItem foodItem, int quantity, BuildContext context) {
@@ -6252,12 +6418,13 @@ class CartProvider with ChangeNotifier {
   }
 
   void clearCart({bool preserveDeliveryQuote = false}) {
+    final hadItems = _items.isNotEmpty;
     if (!preserveDeliveryQuote) DeliveryLocationSession.releasePriceLock();
     _items.clear();
     removeCoupon();
     removeBoxReward(); // 🔥 الجديد: مسح خصم الصندوق عند تفريغ السلة
     notifyListeners();
-    _trackCart();
+    _trackCart(hadItems: hadItems);
   }
 }
 
@@ -13379,6 +13546,18 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       ),
                     ),
                     const SliverToBoxAdapter(child: BeyteiGrowthTile()),
+                    SliverToBoxAdapter(child: Consumer<CartProvider>(
+                      builder: (context, cart, _) => cart.hasGrowthDraft
+                          ? Card(margin: const EdgeInsets.symmetric(horizontal:16,vertical:4),
+                              child: ListTile(
+                                leading: const Icon(Icons.shopping_cart_outlined),
+                                title: const Text('عندك سلة محفوظة'),
+                                subtitle: const Text('استعدها بعد التأكد من توفر المنتجات وأسعارها'),
+                                trailing: cart.growthRestoring ? const SizedBox(width:20,height:20,child:CircularProgressIndicator(strokeWidth:2)) : const Icon(Icons.chevron_left),
+                                onTap: cart.growthRestoring ? null : () => unawaited(cart.restoreGrowthDraft(context)),
+                              ))
+                          : const SizedBox.shrink(),
+                    )),
 
                     SliverPersistentHeader(
                       pinned: true,
