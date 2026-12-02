@@ -34,16 +34,26 @@ class BeyteiGrowth with WidgetsBindingObserver {
   String? _uid, _install, _token, _inviteCode, _pendingCode, _androidScope;
   bool _started=false, _busy=false, _dirty=false, _analytics=false, _marketing=false;
   bool _fetchingPush=false, _readingReferrer=false, _consentBusy=false;
+  bool _revokePending=false, _wasPaused=false;
   int _revision=0, _generation=0, _version=0, _failures=0;
   DateTime? _lastOpen;
   Timer? _timer;
   bool get ready => _uid!=null && _install!=null && _prefs!=null;
   bool get analytics => _analytics;
   bool get marketing => _marketing;
+  bool get preferenceChosen => _revision>0;
+  bool get savingPreference => _consentBusy;
   bool get customerReady => ready && !_staff;
-  bool get _staff => const {'leader','owner','driver','restaurant','manager','admin','team_leader'}.contains(_prefs?.getString('user_role'));
+  bool get _staff {
+    try {
+      return const {'leader','owner','driver','restaurant','manager','admin','team_leader'}.contains(_prefs?.getString('user_role'));
+    } catch (_) { return true; }
+  }
   String get _key => 'beytei_growth_consent_${_uid ?? ""}';
-  int? get _area => _prefs?.getInt('selectedAreaId');
+  int? get _area {
+    try { return _prefs?.getInt('selectedAreaId'); }
+    catch (_) { return null; }
+  }
   String? get inviteCode => _inviteCode;
   void _changed(){changes.value++;}
   void _mark(){_dirty=true;_version++;}
@@ -69,8 +79,8 @@ class BeyteiGrowth with WidgetsBindingObserver {
       }
       WidgetsBinding.instance.addObserver(this);
       FirebaseAuth.instance.authStateChanges().listen(_accountChanged,onError:(_){});
-      FirebaseMessaging.instance.onTokenRefresh.listen((token){
-        if(_marketing){_token=token;_mark();_schedule(wake:true);}
+      FirebaseMessaging.instance.onTokenRefresh.listen((_) {
+        if(_marketing) unawaited(_refreshPush());
       },onError:(_){});
       _accountChanged(FirebaseAuth.instance.currentUser);
     }catch(_){ /* optional service never interrupts the app */ }
@@ -78,7 +88,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
   void _accountChanged(User? user){
     if(_uid==user?.uid)return;
     _generation++;_timer?.cancel();_timer=null;_events.clear();_orders.clear();
-    _uid=user?.uid;_analytics=false;_marketing=false;_revision=0;
+    _uid=user?.uid;_analytics=false;_marketing=false;_revision=0;_revokePending=false;_wasPaused=false;
     _inviteCode=null;_pendingCode=null;_token=null;_androidScope=null;_dirty=false;_failures=0;_lastOpen=null;
     if(ready){
       try{
@@ -87,9 +97,12 @@ class BeyteiGrowth with WidgetsBindingObserver {
           _analytics=state['analytics']==true;
           _marketing=_analytics&&state['marketing']==true;
           _revision=int.tryParse(state['revision'].toString())??0;
+          // Migrate earlier pilot opt-outs without turning collection back on.
+          _revokePending=!_analytics && _revision>0 &&
+              (state['revoke_pending']==true || !state.containsKey('revoke_pending'));
         }
       }catch(_){}
-      if(_revision>0){_mark();_schedule();}
+      if(_revision>0 && (_analytics||_revokePending)){_mark();_schedule();}
       if(_analytics&&!_staff){
         _open();unawaited(_refreshPush());unawaited(_readReferrer());unawaited(_recoverProofs());unawaited(_readAndroidScope());
       }
@@ -102,40 +115,65 @@ class BeyteiGrowth with WidgetsBindingObserver {
     _consentBusy=true;
     final generation=_generation;
     final key=_key;
+    final previousAnalytics=_analytics;
+    // A first-time decline stays on the phone. Only revoke an existing
+    // server-side preference if collection may have been enabled before.
+    final revoke=!analytics&&(_analytics||_revokePending);
+    final rev=max(_revision+1,DateTime.now().millisecondsSinceEpoch);
+    final promo=analytics&&marketing;
+    if(!analytics){
+      _analytics=false;_marketing=false;_events.clear();_orders.clear();
+      _pendingCode=null;_token=null;_inviteCode=null;_androidScope=null;
+      _timer?.cancel();_timer=null;
+    }
+    _changed();
     try{
-      if(!analytics){
-        _analytics=false;_marketing=false;_events.clear();_orders.clear();_pendingCode=null;_token=null;_inviteCode=null;
-        _changed();
-      }
-      final rev=max(_revision+1,DateTime.now().millisecondsSinceEpoch);
-      final promo=analytics&&marketing;
-      if(!await _prefs!.setString(key,jsonEncode({'revision':rev,'analytics':analytics,'marketing':promo})))return false;
+      final saved=await _prefs!.setString(key,jsonEncode({
+        'revision':rev,'analytics':analytics,'marketing':promo,'revoke_pending':revoke,
+      }));
       if(generation!=_generation)return false;
-      _analytics=analytics;_marketing=promo;_revision=rev;
+      if(!saved){
+        // A failed preference write must never enable optional collection.
+        if(!analytics){_revision=rev;_revokePending=revoke;_mark();_schedule(wake:true,immediate:true);}
+        return false;
+      }
+      _analytics=analytics;_marketing=promo;_revision=rev;_revokePending=revoke;
       if(!promo)_token=null;
-      if(analytics){_lastOpen=null;_open();unawaited(_refreshPush());unawaited(_readReferrer());unawaited(_recoverProofs());unawaited(_readAndroidScope());}
-      _mark();_schedule(wake:true,immediate:true);_changed();
+      if(analytics){
+        if(!previousAnalytics){_lastOpen=null;_open();}
+        unawaited(_refreshPush());unawaited(_readReferrer());
+        unawaited(_recoverProofs());unawaited(_readAndroidScope());
+      }
+      _mark();_schedule(wake:true,immediate:true);
       return true;
-    }catch(_){return false;}finally{_consentBusy=false;}
+    }catch(_){
+      if(generation==_generation && !analytics){
+        _revision=rev;_revokePending=revoke;_mark();_schedule(wake:true,immediate:true);
+      }
+      return false;
+    }finally{_consentBusy=false;_changed();}
   }
 
-  void _open(){
+  void _open({bool force=false}){
     if(!_analytics||_staff)return;
     final now=DateTime.now();
-    if(_lastOpen!=null&&now.difference(_lastOpen!).inSeconds<15)return;
+    if(!force&&_lastOpen!=null&&now.difference(_lastOpen!).inSeconds<15)return;
     _lastOpen=now;record('app_open');_schedule(wake:true);
   }
   @override void didChangeAppLifecycleState(AppLifecycleState state){
     if(state==AppLifecycleState.resumed){
-      if(_analytics&&!_staff){_open();unawaited(_refreshPush());unawaited(_readReferrer());unawaited(_recoverProofs());unawaited(_readAndroidScope());}
-      if(_revision>0){_mark();_schedule(wake:true);}
+      if(_analytics&&!_staff){_open(force:_wasPaused);unawaited(_refreshPush());unawaited(_readReferrer());unawaited(_recoverProofs());unawaited(_readAndroidScope());}
+      _wasPaused=false;
+      if(_revision>0&&(_analytics||_revokePending)){_mark();_schedule(wake:true);}
     }else if(state==AppLifecycleState.paused&&_analytics&&!_staff){
+      _wasPaused=true;
       record('app_background');_schedule(immediate:true);
     }
   }
 
   void record(String type,{int? areaId,int? restaurantId,int? productId,int? cartCount,int? messageId,String? sourceOrderId}){
     if(!enabled||!ready||!_analytics||_staff||!_types.contains(type))return;
+    try {
     final area=areaId??_area;
     final e=<String,dynamic>{'event_id':_uuid.v4(),'type':type,'client_ms':DateTime.now().millisecondsSinceEpoch,
       if(area!=null&&area>0)'area_id':area,
@@ -147,6 +185,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
     if(_events.length>=120)_events.removeAt(0);
     _events.add(e);_mark();_schedule();
     if(type=='area_selected')unawaited(_readReferrer());
+    } catch (_) { /* telemetry must never interrupt a customer action */ }
   }
 
   // Only the server may confirm ownership/delivery. The proof is already
@@ -215,7 +254,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
   }
 
   void _schedule({bool wake=false,bool immediate=false}){
-    if(!enabled||!ready||_revision==0||_staff)return;
+    if(!enabled||!ready||_revision==0||_staff||(!_analytics&&!_revokePending))return;
     if(wake)_failures=0;
     if(_failures>=5||_busy)return;
     if(immediate){_timer?.cancel();_timer=null;}
@@ -237,7 +276,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
     return parsed is Map?Map<String,dynamic>.from(parsed):null;
   }
   Future<void> _flush() async{
-    if(_busy||!ready||_revision==0||_staff||(!_dirty&&_events.isEmpty&&_orders.isEmpty&&_pendingCode==null))return;
+    if(_busy||!ready||_revision==0||_staff||(!_analytics&&!_revokePending)||(!_dirty&&_events.isEmpty&&_orders.isEmpty&&_pendingCode==null))return;
     _busy=true;final generation=_generation;final version=_version;
     final batch=_events.take(20).toList(growable:false);
     try{
@@ -246,14 +285,29 @@ class BeyteiGrowth with WidgetsBindingObserver {
         'analytics':_analytics,'marketing':_marketing,
         if(_analytics&&(_area??0)>0)'area_id':_area,
         if(_marketing&&_token!=null)'fcm_token':_token,
+        if(_analytics&&Platform.isAndroid&&_androidScope!=null)'android_scope_id':_androidScope,
         'events':_analytics?batch:[],
       });
       if(generation!=_generation)return;
       if(data==null||data['success']!=true){_failures++;return;}
       final ids=batch.map((e)=>e['event_id']).toSet();
       _events.removeWhere((e)=>ids.contains(e['event_id']));
-      if(version==_version)_dirty=false;
-      _inviteCode=data['invite_code']?.toString();_failures=0;_changed();
+      if(version==_version){
+        _dirty=false;
+        if(!_analytics&&_revokePending&&!_consentBusy){
+          _revokePending=false;
+          // Persist only the acknowledged opt-out; do not send on every launch.
+          try{
+            await _prefs!.setString(_key,jsonEncode({
+              'revision':_revision,'analytics':false,'marketing':false,'revoke_pending':false,
+            }));
+          }catch(_){}
+          if(generation!=_generation)return;
+        }
+      }
+      final code=_analytics?data['invite_code']?.toString():null;
+      if(_inviteCode!=code){_inviteCode=code;_changed();}
+      _failures=0;
       if(_analytics&&_pendingCode!=null&&(_area??0)>0){
         final code=_pendingCode!;
         final result=await _call('claim',body:{'code':code,'method':'play_referrer'});
