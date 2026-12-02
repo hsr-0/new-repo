@@ -93,7 +93,13 @@ class DeliveryLocationSession {
   static final changes = ValueNotifier<int>(0);
   static VerifiedDeliveryLocation? _selected;
   static VerifiedDeliveryLocation? lastDevice;
-  static Position? lastMapHint;
+  static Position? _lastMapHint;
+  static Position? get lastMapHint {
+    final hint = _lastMapHint;
+    if (hint == null) return null;
+    final age = DateTime.now().difference(hint.timestamp);
+    return !age.isNegative && age <= VerifiedDeliveryLocation.maxGpsAge ? hint : null;
+  }
   static Future<VerifiedDeliveryLocation?>? _measuring;
   static Future<void>? _loading;
   static int? _area;
@@ -147,15 +153,27 @@ class DeliveryLocationSession {
     } catch (_) {}
     if (generation != _revision) return;
     final previous = _selected;
+    final previousArea = _area;
     // A GPS fix from this process is useful when the customer first selects a
     // city. A named address from a different city is not silently reused.
     _area = area;
     _saved = saved;
     _selected = saved[prefs.getString(_activeKey(area))] ??
-        (previous != null && !previous.isManual &&
-            previous.isUsableAt(DateTime.now()) ? previous : null);
+        (previous != null && previous.isUsableAt(DateTime.now()) &&
+            (!previous.isManual || (previousArea == 0 && area > 0)) ? previous : null);
     _locked = false;
     _quotes.clear();
+    if (_selected?.isManual == true && previousArea == 0 && area > 0 &&
+        !saved.containsKey(prefs.getString(_activeKey(area)))) {
+      // The pin was confirmed before the customer chose their first city.
+      saved['last'] = _selected!;
+      final data = Map<String, dynamic>.fromEntries(
+          saved.entries.map((e) => MapEntry(e.key, e.value.toSavedPin())));
+      try {
+        await prefs.setString(_key(area), jsonEncode(data));
+        await prefs.setString(_activeKey(area), 'last');
+      } catch (_) {}
+    }
     _notify();
   }
 
@@ -190,7 +208,7 @@ class DeliveryLocationSession {
       if (!age.isNegative && age <= VerifiedDeliveryLocation.maxGpsAge &&
           VerifiedDeliveryLocation.validCoordinates(p.latitude, p.longitude) &&
           p.accuracy.isFinite && p.accuracy > 0) {
-        lastMapHint = p;
+        _lastMapHint = p;
       }
       // A platform provider may return a cached fix. Reject an old timestamp
       // instead of changing it to the time when the result was received.
@@ -267,6 +285,28 @@ class DeliveryLocationSession {
       await select(fix);
     }
     return fix;
+  }
+
+  static Future<void> clearSelection() async {
+    await load();
+    final area = _area ?? 0;
+    ++_revision;
+    _selected = null;
+    lastDevice = null;
+    _lastMapHint = null;
+    _quotes.clear();
+    _locked = false;
+    _notify();
+    final write = _writes.then((_) async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_activeKey(area));
+      for (final key in const ['shared_user_latitude', 'shared_user_longitude',
+        'shared_location_source', 'shared_location_timestamp']) {
+        await prefs.remove(key);
+      }
+    });
+    _writes = write.catchError((Object _) {});
+    try { await write; } catch (_) {}
   }
 
   static void lockQuote() { _locked = true; }

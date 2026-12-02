@@ -441,7 +441,12 @@ Future<void> requestLocationPermissionOnly() async {
   try {
     var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
+      final prefs = await SharedPreferences.getInstance();
+      const key = 'beytei_location_prompted_once_v2';
+      if (prefs.getBool(key) != true) {
+        await prefs.setBool(key, true);
+        permission = await Geolocator.requestPermission();
+      }
     }
     if (permission != LocationPermission.always &&
         permission != LocationPermission.whileInUse) {

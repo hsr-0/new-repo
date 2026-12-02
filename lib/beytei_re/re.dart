@@ -100,7 +100,6 @@ const double AD_COST = 3000.0; // تكلفة الإعلان
 // 🔄 خدمة التحديث الصامت للموقع عند الدخول/العودة
 // =======================================================================
 class LocationService {
-  // ✅ مفاتيح موحدة للمشاركة بين التطبيقات
   static const String LAT_KEY = 'shared_user_latitude';
   static const String LNG_KEY = 'shared_user_longitude';
   static const String LOCATION_SOURCE_KEY = 'shared_location_source';
@@ -109,138 +108,53 @@ class LocationService {
   static const String AREA_NAME_KEY = 'shared_area_name';
   static const int LOCATION_MAX_AGE_HOURS = 24;
 
-  /// حفظ الموقع مع مصدره ووقت الحفظ
   static Future<bool> saveLocation(double lat, double lng, {
-    String source = 'auto',
-    int? areaId,
-    String? areaName,
-    DateTime? capturedAt,
+    String source = 'auto', int? areaId, String? areaName, DateTime? capturedAt,
   }) async {
-    if (!VerifiedDeliveryLocation.validCoordinates(lat, lng)) return false;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setDouble(LAT_KEY, lat);
-      await prefs.setDouble(LNG_KEY, lng);
-      await prefs.setString(LOCATION_SOURCE_KEY, source);
-      await prefs.setInt(LOCATION_TIMESTAMP_KEY, (capturedAt ?? DateTime.now()).millisecondsSinceEpoch);
-
-      // ✅ حفظ المنطقة مع الموقع
-      if (areaId != null) {
-        await prefs.setInt(AREA_ID_KEY, areaId);
-        print("💾 تم حفظ المنطقة مع الموقع: $areaId");
-      }
-      if (areaName != null) {
-        await prefs.setString(AREA_NAME_KEY, areaName);
-      }
-
-      return true;
-    } catch (e) {
-      print('❌ Error saving location: $e');
-      return false;
-    }
+    final manual = source.contains('manual') || source.contains('map');
+    final fix = manual
+        ? VerifiedDeliveryLocation.confirmedPin(lat, lng)
+        : DeliveryLocationSession.lastDevice;
+    if (fix == null || fix.latitude != lat || fix.longitude != lng ||
+        !fix.isUsableAt(DateTime.now())) return false;
+    await DeliveryLocationSession.select(fix);
+    return true;
   }
 
-  /// جلب الموقع المحفوظ مع التحقق من صلاحيته
-  static Future<({double lat, double lng, String source, bool isExpired})?> getSavedLocation() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final lat = prefs.getDouble(LAT_KEY);
-      final lng = prefs.getDouble(LNG_KEY);
-      final source = prefs.getString(LOCATION_SOURCE_KEY) ?? 'unknown';
-      final timestamp = prefs.getInt(LOCATION_TIMESTAMP_KEY);
-
-      if (lat != null && lng != null &&
-          VerifiedDeliveryLocation.validCoordinates(lat, lng)) {
-        final age = timestamp == null ? null :
-            DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(timestamp));
-        final isExpired = age == null || age.isNegative ||
-            age > const Duration(hours: LOCATION_MAX_AGE_HOURS);
-        return (lat: lat, lng: lng, source: source, isExpired: isExpired);
-      }
-      return null;
-    } catch (e) {
-      print('❌ Error getting location: $e');
-      return null;
-    }
+  static Future<({double lat, double lng, String source, bool isExpired})?>
+  getSavedLocation() async {
+    await DeliveryLocationSession.load();
+    final fix = DeliveryLocationSession.selected;
+    return fix == null ? null : (lat: fix.latitude, lng: fix.longitude,
+      source: fix.source, isExpired: !fix.isUsableAt(DateTime.now()));
   }
 
-  /// دالة مبسطة: ترجع الإحداثيات فقط
   static Future<({double lat, double lng})?> getSavedLocationSimple() async {
-    final saved = await getSavedLocation();
-    if (saved != null) return (lat: saved.lat, lng: saved.lng);
-    return null;
+    final fix = await getSavedLocation();
+    return fix == null || fix.isExpired ? null : (lat: fix.lat, lng: fix.lng);
   }
 
-  /// التحقق من وجود موقع محفوظ
-  static Future<bool> hasSavedLocation() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.containsKey(LAT_KEY) && prefs.containsKey(LNG_KEY);
+  static Future<bool> hasSavedLocation() async => await getSavedLocationSimple() != null;
+  static Future<void> clearSavedLocation() => DeliveryLocationSession.clearSelection();
+
+  static Future<geolocator.Position?> tryAutoDetectSilent({
+    Duration timeout = const Duration(seconds: 40),
+  }) async {
+    final fix = await DeliveryLocationSession.measure(force: true);
+    final hint = DeliveryLocationSession.lastMapHint;
+    return fix != null && hint?.timestamp == fix.capturedAt ? hint : null;
   }
 
-  /// حذف الموقع المحفوظ
-  static Future<void> clearSavedLocation() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(LAT_KEY);
-    await prefs.remove(LNG_KEY);
-    await prefs.remove(LOCATION_SOURCE_KEY);
-    await prefs.remove(LOCATION_TIMESTAMP_KEY);
-    await prefs.remove(AREA_ID_KEY);
-    await prefs.remove(AREA_NAME_KEY);
+  static Future<geolocator.Position?> tryAutoDetectWithPermission({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final fix = await VerifiedDeliveryLocation.capture(requestPermission: true);
+    final hint = DeliveryLocationSession.lastMapHint;
+    return fix != null && hint?.timestamp == fix.capturedAt ? hint : null;
   }
 
-  /// محاولة التحديد التلقائي للموقع (صامت - بدون طلب إذن إذا كان مسموحاً مسبقاً)
-  static Future<geolocator.Position?> tryAutoDetectSilent({Duration timeout = const Duration(seconds: 40)}) async {
-    try {
-      bool serviceEnabled = await geolocator.Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) return null;
-
-      geolocator.LocationPermission permission = await geolocator.Geolocator.checkPermission();
-      if (permission == geolocator.LocationPermission.denied) {
-        return null; // لا نطلب إذن هنا، نعود null بصمت
-      }
-      if (permission == geolocator.LocationPermission.deniedForever) return null;
-
-      geolocator.Position position = await geolocator.Geolocator.getCurrentPosition(
-        desiredAccuracy: geolocator.LocationAccuracy.medium,
-        timeLimit: timeout,
-      );
-      return position;
-    } catch (e) {
-      print('❌ Silent auto-detect location failed: $e');
-      return null;
-    }
-  }
-
-  /// محاولة التحديد التلقائي مع طلب الإذن (عند الحاجة)
-  static Future<geolocator.Position?> tryAutoDetectWithPermission({Duration timeout = const Duration(seconds: 10)}) async {
-    try {
-      bool serviceEnabled = await geolocator.Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) return null;
-
-      geolocator.LocationPermission permission = await geolocator.Geolocator.checkPermission();
-      if (permission == geolocator.LocationPermission.denied) {
-        permission = await geolocator.Geolocator.requestPermission();
-        if (permission != geolocator.LocationPermission.whileInUse && permission != geolocator.LocationPermission.always) {
-          return null;
-        }
-      }
-      if (permission == geolocator.LocationPermission.deniedForever) return null;
-
-      geolocator.Position position = await geolocator.Geolocator.getCurrentPosition(
-        desiredAccuracy: geolocator.LocationAccuracy.medium,
-        timeLimit: timeout,
-      );
-      return position;
-    } catch (e) {
-      print('❌ Auto-detect with permission failed: $e');
-      return null;
-    }
-  }
-
-  /// حساب المسافة بين نقطتين
-  static double calculateDistance(double lat1, double lng1, double lat2, double lng2) {
-    return geolocator.Geolocator.distanceBetween(lat1, lng1, lat2, lng2);
-  }
+  static double calculateDistance(double lat1, double lng1, double lat2, double lng2) =>
+      geolocator.Geolocator.distanceBetween(lat1, lng1, lat2, lng2);
 }
 class AppConstants {
 
@@ -6250,7 +6164,7 @@ class CartProvider with ChangeNotifier {
       ),
     );
     if (clear == true) {
-      clearCart();
+      clearCart(preserveDeliveryQuote: true);
       _performAddToCart(foodItem, quantity, context);
     }
   }
@@ -6278,12 +6192,13 @@ class CartProvider with ChangeNotifier {
     if (itemIndex != -1) {
       if (_items[itemIndex].quantity > 1) _items[itemIndex].quantity--;
       else _items.removeAt(itemIndex);
+      if (_items.isEmpty) DeliveryLocationSession.releasePriceLock();
       notifyListeners();
     }
   }
 
-  void clearCart() {
-    DeliveryLocationSession.releasePriceLock();
+  void clearCart({bool preserveDeliveryQuote = false}) {
+    if (!preserveDeliveryQuote) DeliveryLocationSession.releasePriceLock();
     _items.clear();
     removeCoupon();
     removeBoxReward(); // 🔥 الجديد: مسح خصم الصندوق عند تفريغ السلة
@@ -14825,6 +14740,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
                 categories:_subcategories.whereType<Map<String,dynamic>>().map((cat)=>{
                   ...cat,...?_marketSectionStyles[cat['id'] as int],
                 }).toList(), banners:_marketBanners,
+                onLocationEdit:_showLocationRequiredDialog,
                 onRefresh:_refreshMenuManually,
                 onBack:()=>Navigator.pop(pageContext),
                 onCart:(){
@@ -14988,13 +14904,11 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
       unawaited(_refreshMenuOnResume());
-      if (ModalRoute.of(context)?.isCurrent == true) {
-        if (_resumeMenuGps) {
-          _resumeMenuGps = false;
-          unawaited(_resumeMenuGpsFromSettings());
-        } else {
-          unawaited(_refreshDeviceWhileMenuOpen());
-        }
+      if (_resumeMenuGps) {
+        _resumeMenuGps = false;
+        unawaited(_resumeMenuGpsFromSettings());
+      } else if (ModalRoute.of(context)?.isCurrent == true) {
+        unawaited(_refreshDeviceWhileMenuOpen());
       }
     }
   }
@@ -15129,6 +15043,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
 
   Future<void> _applyMenuDestination(VerifiedDeliveryLocation fix) async {
     if (!mounted) return;
+    DeliveryLocationSession.lockQuote();
     setState(() {
       _deliveryLat = fix.latitude;
       _deliveryLng = fix.longitude;
@@ -15145,8 +15060,8 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
     await DeliveryLocationSession.load();
     if (!mounted) return;
     final active = DeliveryLocationSession.selected;
-    if (active?.isManual == true) {
-      if (_deliveryLat != active!.latitude || _deliveryLng != active.longitude) {
+    if (active != null && active.isManual) {
+      if (_deliveryLat != active.latitude || _deliveryLng != active.longitude) {
         await _applyMenuDestination(active);
       }
       return;
@@ -15684,6 +15599,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
                 ...?_marketSectionStyles[int.tryParse('${section['id']}')],
               }).toList(),
               banners: _marketBanners,
+              onLocationEdit: _showLocationRequiredDialog,
               onRefresh: _refreshMenuManually,
               onBack: () async {
                 if (await _onWillPop() && mounted) Navigator.pop(context);
@@ -16699,11 +16615,13 @@ class _CartScreenState extends State<CartScreen> with SingleTickerProviderStateM
           // 💰 حساب قيمة الخصم من المحرك (العرض المميز)
           double premiumDiscount = premium.calculateActualDiscount(cart.items, restaurantId);
           final jointFeed=Provider.of<CustomerProvider>(context).jointRestaurantOffers;
+          BeyteiJointRestaurantOffer? activeJointOffer;
           if (!cart.hasBoxReward && cart.appliedCoupon==null &&
               cart.totalDiscountAmount<=0 && cart.items.isNotEmpty &&
               cart.items.every((item)=>item.categoryId==restaurantId && !item.hasIndividualSale)) {
             for (final deal in jointFeed) {
               if (deal.restaurantId==restaurantId && deal.checkoutReady) {
+                activeJointOffer = deal;
                 final foodBase=(cart.totalPrice-cart.totalPlatformMarkup)
                     .clamp(0.0,double.infinity).toDouble();
                 premiumDiscount=(foodBase*deal.platformPercent/100).roundToDouble() +
@@ -16863,10 +16781,34 @@ class _CartScreenState extends State<CartScreen> with SingleTickerProviderStateM
                   if (premiumDiscount > 0 || boxRewardDiscount > 0)
                     const Divider(height: 20),
 
+                  ValueListenableBuilder<int>(
+                    valueListenable: DeliveryLocationSession.changes,
+                    builder: (context, _, __) {
+                      final quote = DeliveryLocationSession.quoteFor(restaurantId);
+                      double? fee = (quote?['display_fee'] as num?)?.toDouble();
+                      final base = (quote?['original_fee'] as num?)?.toDouble();
+                      if (quote != null && activeJointOffer != null) {
+                        fee = activeJointOffer!.freeDelivery ? 0 : base;
+                      } else if (quote != null &&
+                          premium.config?['discount_type'] != 'delivery_fee' &&
+                          ((quote['discount_amount'] as num?)?.toDouble() ?? 0) > 0) {
+                        fee = base;
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(children: [
+                          const Expanded(child: Text('أجرة التوصيل', style: TextStyle(fontSize: 13))),
+                          Text(fee == null || fee < 0 ? 'تحدد حسب العنوان' :
+                            fee == 0 ? 'مجاني' : '${NumberFormat('#,###').format(fee)} د.ع',
+                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                        ]),
+                      );
+                    },
+                  ),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Text('الإجمالي', style: TextStyle(fontSize: 16, color: Colors.black87, fontWeight: FontWeight.bold)),
+                      const Text('إجمالي المنتجات', style: TextStyle(fontSize: 16, color: Colors.black87, fontWeight: FontWeight.bold)),
                       Text('${NumberFormat('#,###').format(finalTotal)} د.ع', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
                     ],
                   ),
@@ -17664,7 +17606,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
 
   Future<bool> _verifyDestinationBeforeSubmit() async {
     final priced = _capturedPosition;
-    if (priced == null || !mounted) return false;
+    if (priced == null || !mounted || widget.cart.items.isEmpty) return false;
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
     await DeliveryLocationSession.load();
@@ -17679,7 +17621,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     final age = DateTime.now().difference(priced.capturedAt);
     final fresh = await DeliveryLocationSession.measure(
       force: age.isNegative || age > const Duration(seconds: 15));
-    if (!mounted) return false;
+    if (!mounted || widget.cart.items.isEmpty) return false;
+    if (DeliveryLocationSession.selected != priced) {
+      await _calculateInitialFees();
+      return false;
+    }
     if (fresh == null) {
       final choice = await DeliveryLocationUi.reviewMovement(context, previous: priced);
       if (!mounted) return false;
@@ -23549,8 +23495,9 @@ class BeyteiVideoMarketStorefront extends StatefulWidget {
   final Future<void> Function() onRefresh;
   final VoidCallback onBack;
   final VoidCallback onCart;
+  final VoidCallback? onLocationEdit;
   const BeyteiVideoMarketStorefront({super.key, required this.store,
-    this.rootCategoryId, this.headerName,
+    this.rootCategoryId, this.headerName, this.onLocationEdit,
     required this.products, required this.categories, required this.banners,
     required this.onRefresh, required this.onBack, required this.onCart});
   @override
@@ -23624,6 +23571,7 @@ class _BeyteiVideoMarketStorefrontState extends State<BeyteiVideoMarketStorefron
                 rootCategoryId: catId, headerName: categoryName,
                 products: products, categories: widget.categories,
                 banners: widget.banners, onRefresh: widget.onRefresh,
+                onLocationEdit: widget.onLocationEdit,
                 onBack: () => Navigator.of(nestedContext).pop(),
                 onCart:(){Navigator.of(nestedContext).pop();widget.onCart();}),
           )));
@@ -23728,6 +23676,21 @@ class _BeyteiVideoMarketStorefrontState extends State<BeyteiVideoMarketStorefron
                 ),
               ),
             ),
+            if (widget.onLocationEdit != null)
+              SliverToBoxAdapter(child: ValueListenableBuilder<int>(
+                valueListenable: DeliveryLocationSession.changes,
+                builder: (context, _, __) {
+                  final quote = DeliveryLocationSession.quoteFor(widget.store.id);
+                  final fee = (quote?['display_fee'] as num?)?.toDouble();
+                  return ListTile(
+                    dense: true, leading: const Icon(Icons.place_outlined),
+                    title: Text(fee == null || fee < 0 ? 'حدد عنوان التوصيل لحساب الأجرة' :
+                      fee == 0 ? 'التوصيل مجاني' : 'التوصيل ${NumberFormat('#,###').format(fee)} د.ع'),
+                    trailing: const Icon(Icons.edit_location_alt_outlined),
+                    onTap: widget.onLocationEdit,
+                  );
+                },
+              )),
             if (!widget.store.isOpen)
               const SliverToBoxAdapter(child: Padding(
                   padding: EdgeInsets.symmetric(vertical: 8, horizontal: 14),
