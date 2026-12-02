@@ -92,6 +92,7 @@ class _BeyteiGrowthScreenState extends State<BeyteiGrowthScreen>{
           const Divider(),
           if(data==null)const Text('اضغط تحديث بعد الاتصال بالسيرفر. لا تؤثر هذه الخدمة على الطلبات.'),
           if(data!=null)...[
+            Text('مرات فتح رابطك: ${data?['link_clicks']??0}'),
             Text('دعوات مسجلة: ${data?['claimed']??0}'),
             Text('بانتظار مراجعة الإدارة: ${data?['review']??0}'),
             Text('دعوات معتمدة: ${data?['approved']??0}'),
