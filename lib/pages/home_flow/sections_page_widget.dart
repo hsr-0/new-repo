@@ -100,6 +100,10 @@ class LocationService {
       if (isGps && !replaceManual && isManualSource(previous)) {
         return true;
       }
+      // An older cached GPS result must not overwrite a newer position.
+      final previousStamp = prefs.getInt(LOCATION_TIMESTAMP_KEY);
+      if (isGps && !isManualSource(previous) &&
+          previousStamp != null && stamp < previousStamp) return true;
 
       await prefs.setDouble(LAT_KEY, lat);
       await prefs.setDouble(LNG_KEY, lng);
@@ -162,7 +166,8 @@ class LocationService {
     try {
       final position = await Geolocator.getLastKnownPosition();
       if (position == null ||
-          !validCoordinates(position.latitude, position.longitude)) return null;
+          !validCoordinates(position.latitude, position.longitude) ||
+          !position.accuracy.isFinite || position.accuracy <= 0) return null;
       final age = DateTime.now().difference(position.timestamp);
       if (age.isNegative || age > const Duration(minutes: 10)) return null;
       return position;
@@ -517,7 +522,7 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
       if (cached != null && mounted) {
         storedSomeGps = await LocationService.saveLocation(
           cached.latitude, cached.longitude,
-          source: 'auto_recent', replaceManual: true,
+          source: 'auto_recent', replaceManual: requestPermission,
           capturedAt: cached.timestamp,
         );
         if (storedSomeGps && mounted) {
@@ -533,12 +538,13 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
       );
       if (!mounted) return storedSomeGps;
 
-      if (current != null && LocationService.validCoordinates(
-        current.latitude, current.longitude,
-      )) {
+      if (current != null && current.accuracy.isFinite && current.accuracy > 0 &&
+          LocationService.validCoordinates(current.latitude, current.longitude) &&
+          !DateTime.now().difference(current.timestamp).isNegative &&
+          DateTime.now().difference(current.timestamp) <= const Duration(minutes: 1)) {
         final saved = await LocationService.saveLocation(
           current.latitude, current.longitude,
-          source: 'auto_gps', replaceManual: true,
+          source: 'auto_gps', replaceManual: requestPermission,
           capturedAt: current.timestamp,
         );
         if (saved && mounted) {

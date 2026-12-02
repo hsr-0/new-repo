@@ -72,6 +72,7 @@ import 'OrderTracking.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'customer_order_edits_panel.dart';
+import '../services/verified_delivery_location.dart';
 import 'package:uuid/uuid.dart'; // أضف هذه المكتبة في pubspec.yaml
 import 'package:firebase_auth/firebase_auth.dart' as fb_auth;
 
@@ -113,13 +114,15 @@ class LocationService {
     String source = 'auto',
     int? areaId,
     String? areaName,
+    DateTime? capturedAt,
   }) async {
+    if (!VerifiedDeliveryLocation.validCoordinates(lat, lng)) return false;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setDouble(LAT_KEY, lat);
       await prefs.setDouble(LNG_KEY, lng);
       await prefs.setString(LOCATION_SOURCE_KEY, source);
-      await prefs.setInt(LOCATION_TIMESTAMP_KEY, DateTime.now().millisecondsSinceEpoch);
+      await prefs.setInt(LOCATION_TIMESTAMP_KEY, (capturedAt ?? DateTime.now()).millisecondsSinceEpoch);
 
       // ✅ حفظ المنطقة مع الموقع
       if (areaId != null) {
@@ -146,12 +149,12 @@ class LocationService {
       final source = prefs.getString(LOCATION_SOURCE_KEY) ?? 'unknown';
       final timestamp = prefs.getInt(LOCATION_TIMESTAMP_KEY);
 
-      if (lat != null && lng != null) {
-        bool isExpired = false;
-        if (timestamp != null) {
-          final age = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(timestamp));
-          isExpired = age.inHours > LOCATION_MAX_AGE_HOURS;
-        }
+      if (lat != null && lng != null &&
+          VerifiedDeliveryLocation.validCoordinates(lat, lng)) {
+        final age = timestamp == null ? null :
+            DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(timestamp));
+        final isExpired = age == null || age.isNegative ||
+            age > const Duration(hours: LOCATION_MAX_AGE_HOURS);
         return (lat: lat, lng: lng, source: source, isExpired: isExpired);
       }
       return null;
@@ -7497,6 +7500,7 @@ class ApiService {
     required List<FoodItem> cartItems,
     String? couponCode,
     geolocator.Position? position,
+    VerifiedDeliveryLocation? deliveryLocation,
     double? deliveryFee,           // 👈 السعر الذي سيدفعه الزبون (بعد الخصم إن وُجد)
     double? originalDeliveryFee,   // 🔥 [جديد] السعر الحقيقي الذي سيأخذه السائق
     double? deliveryDiscountAmount,// 🔥 [جديد] قيمة خصم التوصيل (الفرق)
@@ -7551,27 +7555,10 @@ class ApiService {
       }
     }
 
-    // 📍 4. تحديد الموقع
-    if (position == null) {
-      try {
-        final savedLocation = await LocationService.getSavedLocationSimple();
-        if (savedLocation != null) {
-          position = geolocator.Position(
-            latitude: savedLocation.lat,
-            longitude: savedLocation.lng,
-            timestamp: DateTime.now(),
-            accuracy: 10,
-            altitude: 0,
-            altitudeAccuracy: 0,
-            heading: 0,
-            headingAccuracy: 0,
-            speed: 0,
-            speedAccuracy: 0,
-          );
-        }
-      } catch (e) {
-        print('⚠️ [SubmitOrder] Failed to get saved location: $e');
-      }
+    // Never promote cached coordinates to a fresh GPS measurement.
+    final destination = deliveryLocation ?? VerifiedDeliveryLocation.fromGps(position);
+    if (destination == null || !destination.isUsableAt(DateTime.now())) {
+      throw StateError('يرجى التحقق من موقع التوصيل قبل إرسال الطلب.');
     }
 
     // 📦 5. بناء payload الطلب
@@ -7656,8 +7643,12 @@ class ApiService {
         ],
 
         // 📍 9. بيانات الموقع
-        if (position != null) {"key": "_shipping_lat", "value": position.latitude.toString()},
-        if (position != null) {"key": "_shipping_lng", "value": position.longitude.toString()},
+        {"key": "_shipping_lat", "value": destination.latitude.toString()},
+        {"key": "_shipping_lng", "value": destination.longitude.toString()},
+        {"key": "_beytei_location_source_v1", "value": destination.source},
+        {"key": "_beytei_location_captured_at_v1", "value": destination.capturedAt.toUtc().toIso8601String()},
+        if (destination.accuracyMeters != null)
+          {"key": "_beytei_location_accuracy_m_v1", "value": destination.accuracyMeters.toString()},
         if (restaurantId != null) {"key": "_restaurant_id", "value": restaurantId.toString()},
         if (regionId != null) {"key": "_region_id", "value": regionId.toString()},
       ],
@@ -10337,7 +10328,7 @@ class BackgroundLocationRefresher {
           pos.latitude,
           pos.longitude,
           source: 'auto_resume_refresh',
-          areaId: areaId,
+          areaId: areaId, capturedAt: pos.timestamp,
         );
         print("📍 [AutoUpdate] تم تحديث الموقع في الخلفية بالـ GPS (تحرك ${distance.toStringAsFixed(0)}م)");
 
@@ -11005,7 +10996,7 @@ class _MapLocationPickerState extends State<MapLocationPicker>
         position.latitude,
         position.longitude,
         source: 'auto_gps',
-        areaId: areaId
+        areaId: areaId, capturedAt: position.timestamp
     );
 
     Future.delayed(const Duration(milliseconds: 600), () {
@@ -15347,7 +15338,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
           lng = recentPosition.longitude;
           source = 'auto_menu';
           await LocationService.saveLocation(lat, lng, source: source,
-              areaId: prefs.getInt('selectedAreaId'));
+              areaId: prefs.getInt('selectedAreaId'), capturedAt: recentPosition.timestamp);
         } else {
           // لا نسعّر اعتماداً على موقع تلقائي قديم قد يبعد كثيراً عن الزبون.
           final timestamp = prefs.getInt(LocationService.LOCATION_TIMESTAMP_KEY);
@@ -15483,7 +15474,8 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
       }
       final prefs = await SharedPreferences.getInstance();
       await LocationService.saveLocation(pos.latitude, pos.longitude,
-          source: 'auto_menu', areaId: prefs.getInt('selectedAreaId'));
+          source: 'auto_menu', areaId: prefs.getInt('selectedAreaId'),
+          capturedAt: pos.timestamp);
       if (!mounted) return;
       _deliveryLat = pos.latitude;
       _deliveryLng = pos.longitude;
@@ -17239,7 +17231,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
   Map<String, String>? _savedProfileSnapshot;
   String _checkoutSessionId = const Uuid().v4();
   bool _isCalculatingFees = true;
-  bool _locationChosenInCheckout = false;
+  int? _pricedAreaId;
   double? _selectedCheckoutLat;
   double? _selectedCheckoutLng;
   String _selectedCheckoutSource = 'auto';
@@ -17254,7 +17246,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
   double _deliveryFee = -1.0;
   double _serviceFee = 0.0;
   double _cashbackAmount = 0.0;
-  geolocator.Position? _capturedPosition;
+  VerifiedDeliveryLocation? _capturedPosition;
   String _locationMessage = "جاري حساب موقعك...";
   late AnimationController _pulseController;
 
@@ -17391,10 +17383,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
             final storedLng = double.tryParse((decoded['landmark_lng'] ?? '').toString());
             _savedLandmarkLatitude = storedLat;
             _savedLandmarkLongitude = storedLng;
-            final currentLocation = await LocationService.getSavedLocationSimple();
+            final currentLocation = _capturedPosition;
             if (storedLat != null && storedLng != null && currentLocation != null) {
               locationChanged = geolocator.Geolocator.distanceBetween(
-                storedLat, storedLng, currentLocation.lat, currentLocation.lng,
+                storedLat, storedLng, currentLocation.latitude, currentLocation.longitude,
               ) > 750;
             }
             if (!mounted) return;
@@ -17431,13 +17423,13 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
       final prefs = await SharedPreferences.getInstance();
       // Location coordinates are NOT frozen with the textual landmark.
       // We retain them only to remind users to check a landmark after moving.
-      final loc = await LocationService.getSavedLocationSimple();
+      final loc = _capturedPosition;
       final payload = jsonEncode({
         'name': name,
         'phone': phone,
         'landmark': landmark,
-        if (loc != null) 'landmark_lat': loc.lat,
-        if (loc != null) 'landmark_lng': loc.lng,
+        if (loc != null) 'landmark_lat': loc.latitude,
+        if (loc != null) 'landmark_lng': loc.longitude,
       });
       final saved = await prefs.setString(_deliveryProfileStorageKey, payload);
       if (!saved) throw StateError('Local storage did not confirm save');
@@ -17446,8 +17438,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
       _savedProfileSnapshot = {
         'name': name, 'phone': phone, 'landmark': landmark,
       };
-      _savedLandmarkLatitude = loc?.lat;
-      _savedLandmarkLongitude = loc?.lng;
+      _savedLandmarkLatitude = loc?.latitude;
+      _savedLandmarkLongitude = loc?.longitude;
       setState(() {
         _hasSavedDeliveryProfile = true;
         _isEditingDeliveryProfile = false;
@@ -17699,8 +17691,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
     return result;
   }
 
-  // لا نعتمد GPS التلقائي أثناء إتمام الطلب؛ نحترم النقطة التي شُرحت أجرتها في المنيو.
-  Future<void> _calculateInitialFees() async {
+  // The previous quote is a price reference only, never a GPS fix.
+  Future<void> _calculateInitialFees({VerifiedDeliveryLocation? verifiedLocation}) async {
     final request = ++_pricingSequence;
     if (!mounted) return;
     setState(() {
@@ -17719,50 +17711,74 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
       final restaurantId = widget.cart.items.first.categoryId;
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
+      final areaId = prefs.getInt('selectedAreaId') ?? 0;
+      final areaName = prefs.getString('selectedAreaName') ?? 'المنطقة';
       Map<String, dynamic>? previousQuote;
       final raw = prefs.getString(_checkoutQuoteKey);
-      if (!_locationChosenInCheckout && raw != null && raw.isNotEmpty) {
+      if (raw != null && raw.isNotEmpty) {
         try {
           final obj = jsonDecode(raw);
-          if (obj is Map && int.tryParse(obj['restaurant_id'].toString()) == restaurantId) {
-            final lat = (obj['lat'] as num?)?.toDouble();
-            final lng = (obj['lng'] as num?)?.toDouble();
-            final timestamp = (obj['timestamp'] as num?)?.toInt() ?? 0;
-            final age = DateTime.now().millisecondsSinceEpoch - timestamp;
-            if (lat != null && lng != null && _validCoordinates(lat, lng) &&
-                age >= 0 && age < const Duration(minutes: 45).inMilliseconds) {
+          if (obj is Map &&
+              int.tryParse(obj['restaurant_id'].toString()) == restaurantId &&
+              int.tryParse(obj['area_id'].toString()) == areaId) {
+            final stamp = (obj['timestamp'] as num?)?.toInt() ?? 0;
+            final age = DateTime.now().millisecondsSinceEpoch - stamp;
+            if (age >= 0 && age < const Duration(minutes: 45).inMilliseconds) {
               previousQuote = Map<String, dynamic>.from(obj);
-              _selectedCheckoutLat = lat;
-              _selectedCheckoutLng = lng;
-              _selectedCheckoutSource = (obj['source'] ?? 'auto').toString();
             }
           }
         } catch (_) {}
       }
-      if (_selectedCheckoutLat == null || _selectedCheckoutLng == null) {
-        final saved = await LocationService.getSavedLocation();
-        if (saved != null && _validCoordinates(saved.lat, saved.lng)) {
-          _selectedCheckoutLat = saved.lat;
-          _selectedCheckoutLng = saved.lng;
-          _selectedCheckoutSource = saved.source;
-        }
+      final saved = await LocationService.getSavedLocation();
+      if (!mounted || request != _pricingSequence) return;
+      var fix = verifiedLocation;
+      if (fix == null && _capturedPosition?.isManual == true) {
+        fix = _capturedPosition;
       }
-      final lat = _selectedCheckoutLat;
-      final lng = _selectedCheckoutLng;
-      if (lat == null || lng == null || !_validCoordinates(lat, lng)) {
-        if (mounted) setState(() {
+      // An old map selection can prefill the picker, but is not authorization
+      // to deliver there in a new checkout. Never replace it silently either.
+      if (fix == null && (_manualSource(saved?.source ?? '') ||
+          _manualSource((previousQuote?['source'] ?? '').toString()))) {
+        final quoteLat = (previousQuote?['lat'] as num?)?.toDouble();
+        final quoteLng = (previousQuote?['lng'] as num?)?.toDouble();
+        setState(() {
+          _selectedCheckoutLat = saved != null && _manualSource(saved.source)
+              ? saved.lat : quoteLat;
+          _selectedCheckoutLng = saved != null && _manualSource(saved.source)
+              ? saved.lng : quoteLng;
+          _selectedCheckoutSource = 'manual_saved_unconfirmed';
+          _capturedPosition = null;
           _deliveryFee = -1;
           _isCalculatingFees = false;
-          _locationMessage = 'موقع التوصيل غير معروف. حدده من الخريطة.';
+          _locationMessage = 'أكد موقع الخريطة أو استخدم موقعك الحالي.';
         });
         return;
       }
-      final areaId = _locationChosenInCheckout
-          ? (prefs.getInt('selectedAreaId') ?? 0)
-          : ((previousQuote?['area_id'] as num?)?.toInt() ?? prefs.getInt('selectedAreaId') ?? 0);
-      final areaName = _locationChosenInCheckout
-          ? (prefs.getString('selectedAreaName') ?? 'المنطقة')
-          : (previousQuote?['area_name']?.toString() ?? prefs.getString('selectedAreaName') ?? 'المنطقة');
+      // Always get a real, recent, high-accuracy GPS fix for automatic mode.
+      if (fix == null || !fix.isUsableAt(DateTime.now())) {
+        fix = await VerifiedDeliveryLocation.capture();
+      }
+      if (!mounted || request != _pricingSequence) return;
+      if (fix == null) {
+        setState(() {
+          _capturedPosition = null;
+          _selectedCheckoutLat = saved?.lat;
+          _selectedCheckoutLng = saved?.lng;
+          _deliveryFee = -1;
+          _isCalculatingFees = false;
+          _locationMessage = 'تعذر الحصول على موقع دقيق. استخدم موقعي الحالي أو حدد الخريطة.';
+        });
+        return;
+      }
+      final destination = fix;
+      final lat = destination.latitude;
+      final lng = destination.longitude;
+      _selectedCheckoutLat = lat;
+      _selectedCheckoutLng = lng;
+      _selectedCheckoutSource = destination.source;
+      await LocationService.saveLocation(lat, lng, source: destination.source,
+          areaId: areaId, capturedAt: destination.capturedAt);
+      if (!mounted || request != _pricingSequence) return;
       if (previousQuote != null && mounted) {
         // إبقاء السعر الذي شاهده المستخدم ظاهرًا أثناء التحقق من التسعير الجديدة.
         setState(() {
@@ -17861,16 +17877,14 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
         _isOutsideDeliveryPolygon = deal['is_outside_polygon'] == true;
         _deliveryDiscountMessage = (deal['message'] ?? '').toString();
         _locationMessage = (feeDetails['message'] ?? 'الموقع المحدد للتوصيل').toString();
-        _capturedPosition = geolocator.Position(
-          latitude: lat, longitude: lng, timestamp: DateTime.now(),
-          accuracy: 20, altitude: 0, heading: 0, speed: 0, speedAccuracy: 0,
-          altitudeAccuracy: 0, headingAccuracy: 0,
-        );
+        _capturedPosition = destination;
+        _pricedAreaId = areaId;
       });
     } catch (e) {
       debugPrint('Checkout quote calculation failed: $e');
       if (mounted && request == _pricingSequence) setState(() {
         _isCalculatingFees = false;
+        _capturedPosition = null;
         _deliveryFee = -1;
         _locationMessage = 'فشل احتساب التسعيرة. حاول تغيير الموقع أو أعد المحاولة.';
       });
@@ -17878,9 +17892,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
   }
 
   Future<void> _openMapPicker() async {
-    // Cancel any in-flight quote check before the user opens the map.
+    if (_isSubmitting || _isLoadingLocationGps || _isCalculatingFees || !mounted) return;
     ++_pricingSequence;
-    if (mounted) setState(() => _isCalculatingFees = true);
+    setState(() => _isCalculatingFees = true);
     final result = await Navigator.push(context, MaterialPageRoute(
       builder: (_) => MapLocationPicker(
         mapStyleUrl: 'https://tiles.openfreemap.org/styles/liberty',
@@ -17892,62 +17906,115 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
       final lat = double.tryParse(result['lat'].toString());
       final lng = double.tryParse(result['lng'].toString());
       if (lat != null && lng != null && _validCoordinates(lat, lng)) {
-        _locationChosenInCheckout = true;
-        _selectedCheckoutLat = lat;
-        _selectedCheckoutLng = lng;
-        _selectedCheckoutSource = 'manual_checkout';
-        final prefs = await SharedPreferences.getInstance();
-        await LocationService.saveLocation(lat, lng,
-            source: 'manual_checkout', areaId: prefs.getInt('selectedAreaId'));
-        await _calculateInitialFees();
+        // A pin explicitly confirmed on the map is a destination, not GPS.
+        // The map's automatic GPS shortcut still requires measured accuracy.
+        final automatic = !_manualSource((result['source'] ?? 'manual_map').toString());
+        final fix = automatic
+            ? await VerifiedDeliveryLocation.capture(requestPermission: true)
+            : VerifiedDeliveryLocation.confirmedPin(lat, lng);
+        if (!mounted) return;
+        if (fix != null) {
+          await _calculateInitialFees(verifiedLocation: fix);
+          return;
+        }
+        setState(() {
+          _capturedPosition = null;
+          _deliveryFee = -1;
+          _isCalculatingFees = false;
+          _locationMessage = 'لم نحصل على GPS دقيق. أكد نقطة الخريطة يدوياً.';
+        });
         return;
       }
     }
-    await _calculateInitialFees(); // عودة دون تعديل: التحقق من السعر القديم.
+    // Cancellation must not confirm any new address.
+    setState(() => _isCalculatingFees = false);
   }
 
   Future<void> _useCurrentGpsInCheckout() async {
-    if (_isLoadingLocationGps || _isSubmitting || !mounted) return;
+    if (_isLoadingLocationGps || _isSubmitting || _isCalculatingFees || !mounted) return;
     setState(() => _isLoadingLocationGps = true);
     try {
-      if (!await geolocator.Geolocator.isLocationServiceEnabled()) {
-        _deliveryMessage('خدمة الموقع مغلقة؛ يمكنك تشغيل GPS أو إبقاء موقع الخريطة.', error: true);
-        await geolocator.Geolocator.openLocationSettings();
+      final fix = await VerifiedDeliveryLocation.capture(requestPermission: true);
+      if (!mounted) return;
+      if (fix == null) {
+        _deliveryMessage('تعذر تحديد موقع دقيق. فعّل الموقع الدقيق من الإعدادات أو حدد الخريطة.', error: true);
         return;
       }
-      var permission = await geolocator.Geolocator.checkPermission();
-      if (permission == geolocator.LocationPermission.denied) {
-        permission = await geolocator.Geolocator.requestPermission();
-      }
-      if (permission != geolocator.LocationPermission.whileInUse &&
-          permission != geolocator.LocationPermission.always) {
-        _deliveryMessage('لم تمنح الموقع؛ سيبقى موقع التوصيل الذي اخترته يدوياً.', error: true);
-        if (permission == geolocator.LocationPermission.deniedForever) {
-          await geolocator.Geolocator.openAppSettings();
-        }
-        return;
-      }
-      final pos = await geolocator.Geolocator.getCurrentPosition(
-        desiredAccuracy: geolocator.LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 18),
-      );
-      if (!_validCoordinates(pos.latitude, pos.longitude) || pos.accuracy > 300) {
-        _deliveryMessage('GPS غير دقيق حالياً، أبقينا موقعك السابق.', error: true);
-        return;
-      }
-      _locationChosenInCheckout = true;
-      _selectedCheckoutLat = pos.latitude;
-      _selectedCheckoutLng = pos.longitude;
-      _selectedCheckoutSource = 'auto_checkout';
-      final prefs = await SharedPreferences.getInstance();
-      await LocationService.saveLocation(pos.latitude, pos.longitude,
-          source: 'auto_checkout', areaId: prefs.getInt('selectedAreaId'));
-      if (mounted) await _calculateInitialFees();
-    } catch (e) {
-      _deliveryMessage('فشل جلب GPS. بقي موقع التوصيل السابق دون تغيير.', error: true);
+      await _calculateInitialFees(verifiedLocation: fix);
     } finally {
       if (mounted) setState(() => _isLoadingLocationGps = false);
     }
+  }
+
+  Future<bool> _verifyDestinationBeforeSubmit() async {
+    final priced = _capturedPosition;
+    if (priced == null || !mounted) return false;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    if (!mounted) return false;
+    final areaId = prefs.getInt('selectedAreaId') ?? 0;
+    if (areaId != _pricedAreaId) {
+      await _calculateInitialFees(verifiedLocation: priced.isManual ? priced : null);
+      return false;
+    }
+    if (priced.isManual) return priced.isUsableAt(DateTime.now());
+    final fresh = await VerifiedDeliveryLocation.capture();
+    if (!mounted) return false;
+    if (fresh == null) {
+      setState(() {
+        _capturedPosition = null;
+        _deliveryFee = -1;
+        _locationMessage = 'تعذر التحقق من موقعك. حدد الخريطة أو أعد تشغيل الموقع الدقيق.';
+      });
+      return false;
+    }
+    final moved = priced.distanceTo(fresh) >
+        VerifiedDeliveryLocation.movementReviewMeters;
+    // Compare the price for the actual measured coordinates, using the same
+    // calculation as the displayed checkout. Never send a different quote.
+    final restaurantId = widget.cart.items.first.categoryId;
+    final config = Provider.of<DeliveryConfigProvider>(context, listen: false);
+    final premium = Provider.of<PremiumCampaignProvider>(context, listen: false);
+    bool samePrice = false;
+    if (config.cachedConfig != null) {
+      final fee = config.calculateFeeDetails(
+        userLat: fresh.latitude, userLng: fresh.longitude,
+        restaurantId: restaurantId, areaId: areaId,
+        areaName: prefs.getString('selectedAreaName') ?? 'المنطقة',
+      );
+      final base = (fee['fee'] as num?)?.toDouble() ?? -1;
+      final deal = _discountForDestination(premium, fresh.latitude,
+          fresh.longitude, base, restaurantId);
+      bool same(double a, double b) => (a - b).abs() <= 0.01;
+      samePrice = base >= 0 &&
+          same(base, _originalDeliveryFee) &&
+          same((deal['display_fee'] as num?)?.toDouble() ?? base, _deliveryFee) &&
+          same((fee['service_fee'] as num?)?.toDouble() ?? 0, _serviceFee) &&
+          same((fee['cashback_amount'] as num?)?.toDouble() ?? 0, _cashbackAmount) &&
+          same((deal['discount_amount'] as num?)?.toDouble() ?? 0, _deliveryDiscountAmount) &&
+          (deal['has_discount'] == true) == _hasDeliveryDiscount &&
+          (deal['is_outside_polygon'] == true) == _isOutsideDeliveryPolygon;
+    }
+    if (moved || !samePrice) {
+      await _calculateInitialFees(verifiedLocation: fresh);
+      if (mounted && _capturedPosition != null && _deliveryFee >= 0) {
+        _deliveryMessage('تم تحديث موقع التوصيل. راجع العنوان والسعر ثم أكد الطلب.');
+      }
+      return false;
+    }
+    // Same pricing and no meaningful movement: use the actual new GPS fix,
+    // not a rewritten timestamp on the previous location.
+    await LocationService.saveLocation(fresh.latitude, fresh.longitude,
+        source: fresh.source, areaId: areaId, capturedAt: fresh.capturedAt);
+    if (!mounted) return false;
+    setState(() {
+      _capturedPosition = fresh;
+      _selectedCheckoutLat = fresh.latitude;
+      _selectedCheckoutLng = fresh.longitude;
+      _selectedCheckoutSource = fresh.source;
+    });
+    _checkLandmarkAfterGps(fresh.latitude, fresh.longitude);
+    return !_requiresLandmarkConfirmation;
   }
 
   @override
@@ -18084,11 +18151,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                 subtitle: _isCalculatingFees
                     ? const Row(children: [SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2)), SizedBox(width: 8), Text("جاري الحساب...", style: TextStyle(color: Colors.blue, fontSize: 12))])
                     : Text(_locationMessage, style: TextStyle(color: _deliveryFee < 0 ? Colors.red.shade700 : Colors.grey.shade600, fontSize: 12)),
-                trailing: TextButton.icon(onPressed: _openMapPicker, icon: const Icon(Icons.map), label: const Text("تعديل")),
+                trailing: TextButton.icon(onPressed: (_isSubmitting || _isCalculatingFees || _isLoadingLocationGps) ? null : _openMapPicker, icon: const Icon(Icons.map), label: const Text("تعديل")),
               ),
             ),
             const SizedBox(height: 15),
-            if (_manualSource(_selectedCheckoutSource))
+            if (_manualSource(_selectedCheckoutSource) || _capturedPosition == null)
               Container(
                 margin: const EdgeInsets.only(bottom: 14),
                 padding: const EdgeInsets.all(14),
@@ -18096,13 +18163,14 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                     border: Border.all(color: const Color(0xFFFFDB9E)),
                     borderRadius: BorderRadius.circular(14)),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  const Text('📍 موقع التوصيل محدد يدوياً',
-                      style: TextStyle(fontWeight: FontWeight.bold)),
+                  Text(_capturedPosition?.isManual == true
+                      ? '📍 موقع التوصيل محدد يدوياً' : '📍 التحقق من موقع التوصيل',
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
                   const SizedBox(height: 5),
-                  const Text('السعر محسوب للموقع الظاهر. هل تريد التوصيل لموقعك الحالي؟',
+                  const Text('يمكنك استخدام موقعك الحالي أو تأكيد نقطة التوصيل من الخريطة.',
                       style: TextStyle(fontSize: 12)),
                   const SizedBox(height: 8),
-                  TextButton.icon(onPressed: _isLoadingLocationGps ? null : _useCurrentGpsInCheckout,
+                  TextButton.icon(onPressed: (_isLoadingLocationGps || _isCalculatingFees || _isSubmitting) ? null : _useCurrentGpsInCheckout,
                       icon: const Icon(Icons.my_location), label: const Text('استخدم موقعي الحالي')),
                 ]),
               ),
@@ -18331,14 +18399,19 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                 onPressed: (_isSubmitting || _isDeliveryProfileLoading || _isCalculatingFees ||
                     _isLoadingLocationGps || _capturedPosition == null || _deliveryFee < 0 ||
                     widget.cart.items.isEmpty) ? null : () async {
+                  if (_isSubmitting) return;
+                  setState(() => _isSubmitting = true);
+                  try {
                   if (_requiresLandmarkConfirmation) {
                     setState(() => _isEditingDeliveryProfile = true);
                     _deliveryMessage('راجع نقطة الدلالة واضغط حفظ قبل تأكيد الطلب.', error: true);
                     return;
                   }
                   if (_isEditingDeliveryProfile && !_formKey.currentState!.validate()) return;
-                  if (!await _saveDeliveryProfile(showMessage: false)) return;
                   if (!await _confirmUnusualPhoneIfNeeded()) return;
+                  if (!mounted || !await _verifyDestinationBeforeSubmit()) return;
+                  if (_requiresLandmarkConfirmation || !mounted) return;
+                  if (!await _saveDeliveryProfile(showMessage: false)) return;
                   if (!mounted) return;
                   if ((jointPromotion?.isCurrent == false) ||
                       (usedPremium && premium.config == null) ||
@@ -18348,8 +18421,6 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                     await _calculateInitialFees();
                     return;
                   }
-                  setState(() => _isSubmitting = true);
-                  try {
                     final prefs = await SharedPreferences.getInstance();
                     final int currentZoneId = prefs.getInt('selectedAreaId') ?? 0;
                     final int? firstRestaurantId = widget.cart.items.isNotEmpty ? widget.cart.items.first.categoryId : null;
@@ -18364,7 +18435,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> with SingleTickerProvid
                       address: _addressController.text,
                       cartItems: widget.cart.items,
                       couponCode: finalCouponCode,
-                      position: _capturedPosition,
+                      deliveryLocation: _capturedPosition,
                       deliveryFee: jointPromotion==null?effectiveDeliveryFee:feeShownToCustomer,
                       // Original fee remains the amount owed to the driver.
                       originalDeliveryFee: _originalDeliveryFee > 0 ? _originalDeliveryFee : _deliveryFee, // للسائق
