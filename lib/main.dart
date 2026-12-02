@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'beytei_growth/growth_tracking.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:audio_session/audio_session.dart';
@@ -233,6 +234,10 @@ void _handleNotificationOpen(Map<String, dynamic> data, String? messageId) {
 }
 
 void handleNotificationClick(Map<String, dynamic> data) {
+  if (data['type'] == 'beytei_growth') {
+    BeyteiGrowth.instance.record('notification_open', messageId: int.tryParse(data['growth_message_id']?.toString() ?? ''));
+    return; // No changes to the existing call, chat or tracking routes.
+  }
   print("🔔 [Notification Click] Type: ${data['type']}");
 
   if (isVoipCall(data)) {
@@ -378,6 +383,22 @@ final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterL
 
 void _showLocalNotification(RemoteMessage message) {
   if (isVoipCall(message.data)) return;
+  if (message.data['type'] == 'beytei_growth') {
+    if (!BeyteiGrowth.enabled || !BeyteiGrowth.instance.marketing || Platform.isIOS) return;
+    const marketingDetails = AndroidNotificationDetails(
+      'beytei_marketing', 'عروض ومكافآت منصة بيتي',
+      channelDescription: 'إشعارات تسويقية اختيارية', importance: Importance.defaultImportance,
+      priority: Priority.defaultPriority, playSound: false,
+    );
+    flutterLocalNotificationsPlugin.show(
+      DateTime.now().millisecondsSinceEpoch.toSigned(31),
+      message.notification?.title ?? 'منصة بيتي',
+      message.notification?.body ?? '',
+      const NotificationDetails(android: marketingDetails),
+      payload: jsonEncode(message.data),
+    );
+    return;
+  }
 
   final String title = message.notification?.title ?? message.data['title'] ?? 'تحديث من منصة بيتي';
   final String body = message.notification?.body ?? message.data['body'] ?? 'لديك تحديث جديد بخصوص طلبك.';
@@ -402,6 +423,18 @@ void _showLocalNotification(RemoteMessage message) {
     platformChannelSpecifics,
     payload: jsonEncode(message.data),
   );
+}
+
+Future<void> _createBeyteiGrowthChannel() async {
+  try {
+    await flutterLocalNotificationsPlugin
+      .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+      ?.createNotificationChannel(const AndroidNotificationChannel(
+        'beytei_marketing', 'عروض ومكافآت منصة بيتي',
+        description: 'إشعارات تسويقية اختيارية',
+        importance: Importance.defaultImportance, playSound: false,
+      ));
+  } catch (_) {}
 }
 
 Future<void> _handleTokenRefresh() async {
@@ -734,6 +767,13 @@ void main() async {
       .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
       ?.createNotificationChannel(channel);
 
+  if (BeyteiGrowth.enabled) {
+    // An independent, non-urgent notification channel, initialized off the critical path.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_createBeyteiGrowthChannel());
+    });
+  }
+
   await FirebaseMessaging.instance.setForegroundNotificationPresentationOptions(
     alert: true,
     badge: true,
@@ -780,6 +820,7 @@ void main() async {
     create: (context) => appState,
     child: const MyApp(),
   ));
+  WidgetsBinding.instance.addPostFrameCallback((_) => BeyteiGrowth.instance.start());
 }
 
 // =======================================================================
