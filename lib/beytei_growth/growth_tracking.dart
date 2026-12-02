@@ -25,7 +25,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
   static const _types = <String>{
     'app_open','app_background','area_selected','restaurant_view','product_view',
     'cart_updated','cart_cleared','checkout_started','order_submitted_hint',
-    'notification_open','referral_open',
+    'notification_open','referral_open','order_submit_started',
   };
   final changes = ValueNotifier<int>(0);
   final List<Map<String,dynamic>> _events = [];
@@ -40,6 +40,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
   bool get ready => _uid!=null && _install!=null && _prefs!=null;
   bool get analytics => _analytics;
   bool get marketing => _marketing;
+  bool get customerReady => ready && !_staff;
   bool get _staff => const {'leader','owner','driver','restaurant','manager','admin','team_leader'}.contains(_prefs?.getString('user_role'));
   String get _key => 'beytei_growth_consent_${_uid ?? ""}';
   int? get _area => _prefs?.getInt('selectedAreaId');
@@ -133,14 +134,15 @@ class BeyteiGrowth with WidgetsBindingObserver {
     }
   }
 
-  void record(String type,{int? areaId,int? restaurantId,int? productId,int? cartCount}){
+  void record(String type,{int? areaId,int? restaurantId,int? productId,int? cartCount,int? messageId}){
     if(!enabled||!ready||!_analytics||_staff||!_types.contains(type))return;
     final area=areaId??_area;
     final e=<String,dynamic>{'event_id':_uuid.v4(),'type':type,'client_ms':DateTime.now().millisecondsSinceEpoch,
       if(area!=null&&area>0)'area_id':area,
       if(restaurantId!=null&&restaurantId>0)'restaurant_id':restaurantId,
       if(productId!=null&&productId>0)'product_id':productId,
-      if(cartCount!=null)'cart_count':cartCount.clamp(0,9999)};
+      if(cartCount!=null)'cart_count':cartCount.clamp(0,9999),
+      if(messageId!=null&&messageId>0)'message_id':messageId};
     if(_events.length>=120)_events.removeAt(0);
     _events.add(e);_mark();_schedule();
     if(type=='area_selected')unawaited(_readReferrer());
