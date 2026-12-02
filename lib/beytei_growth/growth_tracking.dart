@@ -24,7 +24,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
   static const _native = MethodChannel('beytei/growth');
   static const _types = <String>{
     'app_open','app_background','area_selected','restaurant_view','product_view',
-    'cart_updated','cart_cleared','checkout_started','order_submitted_hint',
+    'cart_updated','cart_snapshot_saved','cart_cleared','checkout_started','order_submitted_hint',
     'notification_open','referral_open','order_submit_started',
   };
   final changes = ValueNotifier<int>(0);
