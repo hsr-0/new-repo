@@ -14514,7 +14514,10 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
   double _originalFee = -1;
   double _deliveryDiscount = 0;
   int _quoteRequestId = 0;
-  static const String _checkoutQuoteKey = 'beytei_delivery_quote_v3';
+  bool _resumeMenuGps = false;
+  bool _menuAddressDialogOpen = false;
+  bool _locationChangedNotice = false;
+  Timer? _menuLocationTimer;
 
   // Local wall-clock timer only: never requests the network. Keeps automatic opening
   // and closing times correct even when a customer leaves the menu open.
@@ -14941,6 +14944,12 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _scrollController.addListener(_onScroll);
     BeyteiMenuCacheEvents.menuChangeSequence.addListener(_handleMenuUpdated);
+    _menuLocationTimer = Timer.periodic(const Duration(minutes: 2), (_) {
+      if (mounted && ModalRoute.of(context)?.isCurrent == true &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        unawaited(_refreshDeviceWhileMenuOpen());
+      }
+    });
     // While this route is visible, keep real opening flags fresh.
     _menuStatusTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       if (!mounted ||
@@ -14979,6 +14988,14 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
       unawaited(_refreshMenuOnResume());
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        if (_resumeMenuGps) {
+          _resumeMenuGps = false;
+          unawaited(_resumeMenuGpsFromSettings());
+        } else {
+          unawaited(_refreshDeviceWhileMenuOpen());
+        }
+      }
     }
   }
 
@@ -15019,6 +15036,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
     BeyteiMenuCacheEvents.menuChangeSequence.removeListener(_handleMenuUpdated);
     _openingBoundaryTimer?.cancel();
     _menuStatusTimer?.cancel();
+    _menuLocationTimer?.cancel();
     _menuSearchDebounce?.cancel();
     _menuSearchController.dispose();
     _menuSearchFocus.dispose();
@@ -15066,80 +15084,94 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
 
   Future<void> _performFullLocationAndFeeCheck() async {
     if (!mounted) return;
+    final request = ++_quoteRequestId;
     setState(() {
       _isLoadingDeliveryFee = true;
       _deliveryMessage = 'جاري تحديد سعر التوصيل...';
     });
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      final current = await LocationService.getSavedLocation();
-      if (!mounted) return;
-      if (current == null || !_validCoordinates(current.lat, current.lng)) {
-        setState(() {
-          _deliveryFee = -1;
-          _isLoadingDeliveryFee = false;
-          _deliveryMessage = 'يرجى تحديد موقع التوصيل';
-        });
-        _showLocationRequiredDialog();
-        return;
-      }
-      // الموقع اليدوي لا يُستبدل بصمت؛ أما الموقع التلقائي فنحاول تحديثه مرة
-      // واحدة عند دخول المنيو، من دون طلب إذن جديد إذا كان مرفوضاً.
-      var lat = current.lat;
-      var lng = current.lng;
-      var source = current.source;
-      if (!_isManualSource(source)) {
-        final lastSavedMs = prefs.getInt(LocationService.LOCATION_TIMESTAMP_KEY) ?? 0;
-        final isRecent = lastSavedMs > 0 &&
-            DateTime.now().millisecondsSinceEpoch - lastSavedMs <
-                const Duration(minutes: 5).inMilliseconds;
-        final recentPosition = isRecent ? null : await LocationService.tryAutoDetectSilent(
-          timeout: const Duration(seconds: 5),
-        );
-        if (!mounted) return;
-        if (recentPosition != null && recentPosition.accuracy <= 300 &&
-            _validCoordinates(recentPosition.latitude, recentPosition.longitude)) {
-          lat = recentPosition.latitude;
-          lng = recentPosition.longitude;
-          source = 'auto_menu';
-          await LocationService.saveLocation(lat, lng, source: source,
-              areaId: prefs.getInt('selectedAreaId'), capturedAt: recentPosition.timestamp);
+      await DeliveryLocationSession.load();
+      if (!mounted || request != _quoteRequestId) return;
+      var fix = DeliveryLocationSession.selected;
+      if (fix == null || !fix.isUsableAt(DateTime.now())) {
+        final fresh = await DeliveryLocationSession.measure(force: true);
+        if (!mounted || request != _quoteRequestId) return;
+        final active = DeliveryLocationSession.selected;
+        if (active?.isManual == true) {
+          fix = active;
+        } else if (fresh != null &&
+            !(fix != null && DeliveryLocationSession.priceLocked &&
+              fix.distanceTo(fresh) > VerifiedDeliveryLocation.majorMovementMeters)) {
+          await DeliveryLocationSession.select(fresh);
+          fix = fresh;
         } else {
-          // لا نسعّر اعتماداً على موقع تلقائي قديم قد يبعد كثيراً عن الزبون.
-          final timestamp = prefs.getInt(LocationService.LOCATION_TIMESTAMP_KEY);
-          final stale = timestamp == null ||
-              DateTime.now().millisecondsSinceEpoch - timestamp >
-                  const Duration(minutes: 15).inMilliseconds;
-          if (stale) {
-            setState(() {
-              _deliveryFee = -1;
-              _isLoadingDeliveryFee = false;
-              _deliveryMessage = 'الموقع السابق قديم؛ حدّد الموقع الحالي أو اختر الخريطة';
-            });
-            _showLocationRequiredDialog();
-            return;
-          }
+          setState(() {
+            _deliveryFee = -1;
+            _isLoadingDeliveryFee = false;
+            _locationChangedNotice = fresh != null;
+            _deliveryMessage = fresh == null
+              ? 'حدد عنوان التوصيل لحساب الأجرة. يمكنك متابعة التصفح.'
+              : 'تغيّر موقع الهاتف. اختر عنوان التوصيل لحساب الأجرة.';
+          });
+          return;
         }
       }
-      _deliveryLat = lat;
-      _deliveryLng = lng;
-      _deliverySource = source;
-      _isUsingManualLocation = _isManualSource(source);
-      await _calculateDeliveryFee();
-    } catch (e) {
-      if (mounted) setState(() {
+      if (!mounted || request != _quoteRequestId || fix == null) return;
+      await _applyMenuDestination(fix);
+    } catch (_) {
+      if (mounted && request == _quoteRequestId) setState(() {
         _isLoadingDeliveryFee = false;
         _deliveryFee = -1;
-        _deliveryMessage = 'تعذر قراءة الموقع، يرجى المحاولة';
+        _deliveryMessage = 'حدد عنوان التوصيل، أو تابع تصفح المنيو.';
       });
+    }
+  }
+
+  Future<void> _applyMenuDestination(VerifiedDeliveryLocation fix) async {
+    if (!mounted) return;
+    setState(() {
+      _deliveryLat = fix.latitude;
+      _deliveryLng = fix.longitude;
+      _deliverySource = fix.source;
+      _isUsingManualLocation = fix.isManual;
+      _locationChangedNotice = false;
+    });
+    await _calculateDeliveryFee();
+  }
+
+  Future<void> _refreshDeviceWhileMenuOpen() async {
+    if (!mounted || _isFetchingGps || _isLoadingDeliveryFee ||
+        _menuAddressDialogOpen) return;
+    await DeliveryLocationSession.load();
+    if (!mounted) return;
+    final active = DeliveryLocationSession.selected;
+    if (active?.isManual == true) {
+      if (_deliveryLat != active!.latitude || _deliveryLng != active.longitude) {
+        await _applyMenuDestination(active);
+      }
+      return;
+    }
+    final fresh = await DeliveryLocationSession.measure(force: true);
+    if (!mounted || fresh == null || _isFetchingGps || _isLoadingDeliveryFee ||
+        ModalRoute.of(context)?.isCurrent != true) return;
+    if (DeliveryLocationSession.selected?.isManual == true) return;
+    if (active == null || _deliveryFee < 0) {
+      if (active == null || !DeliveryLocationSession.priceLocked ||
+          active.distanceTo(fresh) <= VerifiedDeliveryLocation.majorMovementMeters) {
+        await DeliveryLocationSession.select(fresh);
+        if (mounted) await _applyMenuDestination(fresh);
+      }
+    } else if (active.distanceTo(fresh) > VerifiedDeliveryLocation.majorMovementMeters) {
+      setState(() => _locationChangedNotice = true);
     }
   }
 
   Future<void> _calculateDeliveryFee() async {
     final lat = _deliveryLat;
     final lng = _deliveryLng;
-    if (!mounted || lat == null || lng == null || !_validCoordinates(lat, lng)) {
+    final destination = DeliveryLocationSession.selected;
+    if (!mounted || lat == null || lng == null || !_validCoordinates(lat, lng) ||
+        destination == null || destination.latitude != lat || destination.longitude != lng) {
       if (mounted) setState(() {_deliveryFee = -1; _isLoadingDeliveryFee = false;});
       return;
     }
@@ -15175,7 +15207,10 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
       final serviceFee = (result['service_fee'] as num?)?.toDouble() ?? 0;
       final cashback = (result['cashback_amount'] as num?)?.toDouble() ?? 0;
       final message = (result['message'] ?? '').toString();
-      // تسعيرة شاشة المنيو محفوظة مع الموقع ذاته لاستعمالها في إتمام الطلب.
+      if (DeliveryLocationSession.selected != destination) {
+        if (mounted) setState(() { _isLoadingDeliveryFee = false; _deliveryFee = -1; });
+        return;
+      }
       final quote = <String, dynamic>{
         'restaurant_id': widget.restaurant.id,
         'lat': lat, 'lng': lng, 'source': _deliverySource,
@@ -15189,8 +15224,8 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
         'message': message,
         'timestamp': DateTime.now().millisecondsSinceEpoch,
       };
-      await prefs.setString(_checkoutQuoteKey, jsonEncode(quote));
       if (!mounted || request != _quoteRequestId) return;
+      DeliveryLocationSession.saveQuote(widget.restaurant.id, quote);
       setState(() {
         _deliveryFee = amount;
         _originalFee = baseFee;
@@ -15212,47 +15247,35 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
   Future<void> _tryUseCurrentGpsInMenu() async {
     if (_isFetchingGps || !mounted) return;
     setState(() => _isFetchingGps = true);
+    DeliveryGpsResult? result;
     try {
-      if (!await geolocator.Geolocator.isLocationServiceEnabled()) {
-        _showMenuLocationMessage('خدمة الموقع مغلقة. فعّل GPS أو استخدم موقع الخريطة.');
-        await geolocator.Geolocator.openLocationSettings();
-        return;
-      }
-      var permission = await geolocator.Geolocator.checkPermission();
-      if (permission == geolocator.LocationPermission.denied) {
-        permission = await geolocator.Geolocator.requestPermission();
-      }
-      if (permission != geolocator.LocationPermission.whileInUse &&
-          permission != geolocator.LocationPermission.always) {
-        _showMenuLocationMessage('لم تمنح إذن الموقع. يمكنك اختيار موقع التوصيل من الخريطة.');
-        if (permission == geolocator.LocationPermission.deniedForever) {
-          await geolocator.Geolocator.openAppSettings();
-        }
-        return;
-      }
-      final pos = await geolocator.Geolocator.getCurrentPosition(
-        desiredAccuracy: geolocator.LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 18),
-      );
-      if (!_validCoordinates(pos.latitude, pos.longitude) || pos.accuracy > 300) {
-        _showMenuLocationMessage('دقة GPS غير كافية للتسعير. أبقينا موقع الخريطة، ويمكنك المحاولة لاحقاً.');
-        return;
-      }
-      final prefs = await SharedPreferences.getInstance();
-      await LocationService.saveLocation(pos.latitude, pos.longitude,
-          source: 'auto_menu', areaId: prefs.getInt('selectedAreaId'),
-          capturedAt: pos.timestamp);
+      result = await DeliveryLocationUi.requestCurrent(context,
+        onSettings: () => _resumeMenuGps = true);
       if (!mounted) return;
-      _deliveryLat = pos.latitude;
-      _deliveryLng = pos.longitude;
-      _deliverySource = 'auto_menu';
-      setState(() => _isUsingManualLocation = false);
-      await _calculateDeliveryFee();
-      _showMenuLocationMessage('تم تحديث موقع التوصيل والسعر حسب موقعك الحالي.');
-    } catch (e) {
-      _showMenuLocationMessage('تعذّر تحديد موقعك الآن. سنحتفظ بموقع التوصيل السابق، أو اختره من الخريطة.');
+      if (result.fix != null) {
+        await DeliveryLocationSession.select(result.fix!);
+        if (mounted) await _applyMenuDestination(result.fix!);
+      }
+    } catch (_) {
+      _showMenuLocationMessage('تعذر تحديث الموقع. اختر عنوانك من الخريطة.');
     } finally {
       if (mounted) setState(() => _isFetchingGps = false);
+    }
+    if (!mounted || result == null) return;
+    if (result.action != DeliveryGpsAction.settings) _resumeMenuGps = false;
+    if (result.action == DeliveryGpsAction.map) await _handleManualLocationPickInMenu();
+  }
+
+  Future<void> _resumeMenuGpsFromSettings() async {
+    await Future.delayed(const Duration(milliseconds: 500));
+    if (!mounted) return;
+    final fix = await DeliveryLocationSession.measure(force: true);
+    if (!mounted) return;
+    if (fix != null) {
+      await DeliveryLocationSession.select(fix);
+      if (mounted) await _applyMenuDestination(fix);
+    } else {
+      _showMenuLocationMessage('لم يتوفر موقع دقيق بعد. يمكنك اختيار الخريطة.');
     }
   }
 
@@ -15265,190 +15288,87 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildManualLocationNotice() {
-    if (!_isUsingManualLocation) return const SizedBox.shrink();
+    final needsLocation = !_isLoadingDeliveryFee && _deliveryFee < 0;
+    if (!_isUsingManualLocation && !needsLocation && !_locationChangedNotice) {
+      return const SizedBox.shrink();
+    }
     return Container(
-      margin: const EdgeInsets.fromLTRB(14, 12, 14, 2),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFF7E8),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFFFDB9E)),
-      ),
+      margin: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(color: const Color(0xFFFFF7E8),
+        borderRadius: BorderRadius.circular(12)),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Row(children: [
-          Icon(Icons.location_on_outlined, color: Color(0xFFA96906)),
-          SizedBox(width: 8),
-          Expanded(child: Text('تم تحديد موقع التوصيل يدوياً',
-              style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF744800)))),
-        ]),
-        const SizedBox(height: 6),
-        const Text('سعر التوصيل محسوب لهذا الموقع. هل تريد التوصيل لموقعك الحالي بدلاً منه؟',
-            style: TextStyle(fontSize: 12, height: 1.4)),
-        const SizedBox(height: 9),
-        Wrap(spacing: 8, runSpacing: 5, children: [
-          FilledButton.icon(
-            onPressed: _isFetchingGps ? null : _tryUseCurrentGpsInMenu,
-            icon: _isFetchingGps ? const SizedBox(width: 14, height: 14,
-                child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.my_location, size: 17),
-            label: const Text('استخدم موقعي الحالي'),
-          ),
+        Text(_locationChangedNotice ? 'تغيّر موقع الهاتف' :
+            needsLocation ? 'حدد عنوان التوصيل لحساب الأجرة' : 'موقع التوصيل محدد يدوياً',
+          style: const TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 4),
+        Text(needsLocation ? 'يمكنك تصفح المنتجات وإضافة ما تريده دون إذن الموقع.'
+            : _locationChangedNotice ? 'أبقِ العنوان المختار أو حدّثه قبل الطلب.'
+            : 'الأجرة محسوبة لهذا العنوان.',
+          style: const TextStyle(fontSize: 12)),
+        Wrap(spacing: 8, children: [
           TextButton.icon(
-            onPressed: _handleManualLocationPickInMenu,
+            onPressed: _isFetchingGps ? null : _tryUseCurrentGpsInMenu,
+            icon: const Icon(Icons.my_location, size: 17),
+            label: const Text('موقعي الحالي')),
+          TextButton.icon(
+            onPressed: _isFetchingGps ? null : _showLocationRequiredDialog,
             icon: const Icon(Icons.map_outlined, size: 17),
-            label: const Text('تعديل على الخريطة'),
-          ),
+            label: const Text('اختيار عنوان')),
         ]),
       ]),
     );
   }
 
-  void _showLocationRequiredDialog() {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => WillPopScope(
-        onWillPop: () async => false,
-        child: Dialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25)),
-          backgroundColor: Colors.transparent,
-          child: Container(
-            padding: const EdgeInsets.all(2),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Colors.orange, Colors.deepOrange],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(25),
-            ),
-            child: Container(
-              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(23)),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(vertical: 20),
-                    decoration: const BoxDecoration(
-                      color: Colors.orange,
-                      borderRadius: BorderRadius.only(topLeft: Radius.circular(23), topRight: Radius.circular(23)),
-                    ),
-                    child: const Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.location_on_rounded, color: Colors.white, size: 28),
-                        SizedBox(width: 10),
-                        Text('تحديد موقع التوصيل', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
-                      ],
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(25),
-                    child: Column(
-                      children: [
-                        const Text(
-                          'لحساب تكلفة التوصيل من هذا المطعم بدقة، يرجى تحديد موقعك على الخريطة أو تفعيل الـ GPS.',
-                          style: TextStyle(fontSize: 15, height: 1.6, color: Colors.grey),
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 25),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            ElevatedButton.icon(
-                              onPressed: () async {
-                                Navigator.pop(ctx);
-                                final success = await _handleManualLocationPickInMenu();
-                                if (!success && mounted) {
-                                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                                    if (mounted) _showLocationRequiredDialog();
-                                  });
-                                }
-                              },
-                              icon: const Icon(Icons.map_outlined),
-                              label: const Text('تحديد الموقع من الخريطة', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Theme.of(context).primaryColor,
-                                foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(vertical: 14),
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            OutlinedButton.icon(
-                              onPressed: () async {
-                                Navigator.pop(ctx);
-                                _tryUseCurrentGpsInMenu();
-                              },
-                              icon: const Icon(Icons.gps_fixed),
-                              label: const Text('أعد المحاولة بالـ GPS'),
-                              style: OutlinedButton.styleFrom(
-                                side: BorderSide(color: Colors.grey.shade300, width: 2),
-                                foregroundColor: Colors.grey.shade700,
-                                padding: const EdgeInsets.symmetric(vertical: 12),
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 15),
-                        TextButton(
-                          onPressed: () {
-                            Navigator.pop(ctx);
-                            Navigator.pop(context);
-                          },
-                          child: const Text('العودة للمطاعم', style: TextStyle(color: Colors.grey, fontSize: 14)),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
+  Future<void> _showLocationRequiredDialog() async {
+    if (!mounted || _menuAddressDialogOpen || _isFetchingGps) return;
+    _menuAddressDialogOpen = true;
+    String? action;
+    try {
+      action = await DeliveryLocationUi.chooseAddress(context);
+    } finally {
+      _menuAddressDialogOpen = false;
+    }
+    if (!mounted || action == null) return;
+    if (action == 'gps') {
+      await _tryUseCurrentGpsInMenu();
+    } else if (action == 'map') {
+      await _handleManualLocationPickInMenu();
+    } else {
+      final fix = action.startsWith('saved:')
+        ? await DeliveryLocationSession.chooseSaved(action.substring(6))
+        : action.startsWith('name:')
+          ? await DeliveryLocationSession.saveSelectedAs(action.substring(5)) : null;
+      if (mounted && fix != null) await _applyMenuDestination(fix);
+    }
   }
 
   Future<bool> _handleManualLocationPickInMenu() async {
+    if (!mounted || _isFetchingGps) return false;
     try {
-      final savedLat = _deliveryLat;
-      final savedLng = _deliveryLng;
+      final hint = DeliveryLocationSession.lastMapHint;
+      final active = DeliveryLocationSession.selected;
       final result = await Navigator.push(context, MaterialPageRoute(
         builder: (_) => MapLocationPicker(
           mapStyleUrl: 'https://tiles.openfreemap.org/styles/liberty',
-          initialLat: savedLat, initialLng: savedLng,
+          initialLat: active?.latitude ?? hint?.latitude,
+          initialLng: active?.longitude ?? hint?.longitude,
         ),
       ));
-      if (!mounted) return false;
-      if (result is Map && result['lat'] != null && result['lng'] != null) {
-        final lat = double.tryParse(result['lat'].toString());
-        final lng = double.tryParse(result['lng'].toString());
-        if (lat != null && lng != null && _validCoordinates(lat, lng)) {
-          final prefs = await SharedPreferences.getInstance();
-          await LocationService.saveLocation(lat, lng,
-              source: 'manual_map', areaId: prefs.getInt('selectedAreaId'));
-          _deliveryLat = lat;
-          _deliveryLng = lng;
-          _deliverySource = 'manual_map';
-          setState(() => _isUsingManualLocation = true);
-          await _calculateDeliveryFee();
-          return _deliveryFee >= 0;
-        }
-      }
-      return false;
-    } catch (e) {
-      debugPrint('Manual location picker error: $e');
+      if (!mounted || result is! Map || result['lat'] == null ||
+          result['lng'] == null) return false;
+      final fix = DeliveryLocationSession.selected;
+      if (fix == null || !fix.isManual) return false;
+      await _applyMenuDestination(fix);
+      return _deliveryFee >= 0;
+    } catch (_) {
+      if (mounted) _showMenuLocationMessage('تعذر فتح الخريطة. حاول مرة أخرى.');
       return false;
     }
   }
 
   void _retryCalculation() {
-    if (_deliveryLat != null && _deliveryLng != null) {
-      _calculateDeliveryFee();
-    } else {
-      _tryUseCurrentGpsInMenu();
-    }
+    unawaited(_showLocationRequiredDialog());
   }
 
   Future<bool> _cachedSectionsStillValid(SharedPreferences prefs, int id) async {
@@ -15656,6 +15576,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
       }
       return false;
     }
+    DeliveryLocationSession.releasePriceLock();
     return true;
   }
 
@@ -15674,7 +15595,7 @@ class _MenuScreenState extends State<MenuScreen> with WidgetsBindingObserver {
     Color textColor = Colors.white;
     IconData icon = Icons.delivery_dining;
     String displayText = '';
-    VoidCallback? onTapAction;
+    VoidCallback? onTapAction = _isFetchingGps ? null : _showLocationRequiredDialog;
 
     if (_isLoadingDeliveryFee) {
       displayText = 'جاري الحساب...';
