@@ -256,7 +256,7 @@ class BeyteiGrowth with WidgetsBindingObserver {
       _inviteCode=data['invite_code']?.toString();_failures=0;_changed();
       if(_analytics&&_pendingCode!=null&&(_area??0)>0){
         final code=_pendingCode!;
-        final result=await _call('claim',body:{'code':code});
+        final result=await _call('claim',body:{'code':code,'method':'play_referrer'});
         if(generation!=_generation||!_analytics)return;
         if(result?['success']==true){
           _pendingCode=null;
