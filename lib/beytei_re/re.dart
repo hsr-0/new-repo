@@ -6283,6 +6283,7 @@ class CartProvider with ChangeNotifier {
   }
 
   void clearCart() {
+    DeliveryLocationSession.releasePriceLock();
     _items.clear();
     removeCoupon();
     removeBoxReward(); // 🔥 الجديد: مسح خصم الصندوق عند تفريغ السلة
@@ -10269,85 +10270,11 @@ void main() async {
 // 🔄 خدمة التحديث الصامت للموقع عند الدخول/العودة (ضعها قبل الكلاس)
 // =======================================================================
 class BackgroundLocationRefresher {
-  static bool _isUpdating = false;
-
-  /// تحديث الموقع في الخلفية عند فتح التطبيق أو استئنافه
   static Future<void> silentRefresh() async {
-    if (_isUpdating) return;
-    _isUpdating = true;
-
-    try {
-      final prefs = await SharedPreferences.getInstance();
-
-      // 🔥 التعديل الجذري الأهم: حماية الموقع اليدوي من المسح!
-      // إذا كان المستخدم قد حدد موقعه بيده من الخريطة، نمنع الـ GPS من التدخل
-      final source = prefs.getString(LocationService.LOCATION_SOURCE_KEY);
-      if (source != null && source.contains('manual')) {
-        print("📍 [AutoUpdate] تم إيقاف التحديث التلقائي لأن الموقع محدد يدوياً من قبل المستخدم.");
-        _isUpdating = false;
-        return;
-      }
-
-      // التأكد من وجود موقع محفوظ مسبقاً
-      final savedLat = prefs.getDouble(LocationService.LAT_KEY);
-      final savedLng = prefs.getDouble(LocationService.LNG_KEY);
-
-      if (savedLat == null || savedLng == null) {
-        _isUpdating = false;
-        return; // لا يوجد موقع سابق، ننتظر التحديد اليدوي
-      }
-
-      // فحص صامت لحالة الـ GPS والصلاحيات
-      if (!await Geolocator.isLocationServiceEnabled()) {
-        _isUpdating = false;
-        return;
-      }
-
-      final perm = await Geolocator.checkPermission();
-      if (perm != LocationPermission.whileInUse && perm != LocationPermission.always) {
-        _isUpdating = false;
-        return;
-      }
-
-      // جلب الموقع الحالي بسرعة (بدون تعطيل الواجهة)
-      final pos = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.low,
-        timeLimit: const Duration(seconds: 15), // مهلة قصيرة جداً
-      );
-
-      // حساب المسافة لتجنب التحديثات غير الضرورية
-      final distance = Geolocator.distanceBetween(
-          savedLat, savedLng, pos.latitude, pos.longitude);
-
-      // تحديث فقط إذا تحرك المستخدم أكثر من 50 متر
-      if (distance > 50.0) {
-        // جلب رقم المنطقة لكي لا يتم مسحه عند التحديث
-        final areaId = prefs.getInt(LocationService.AREA_ID_KEY) ?? prefs.getInt('selectedAreaId');
-
-        await LocationService.saveLocation(
-          pos.latitude,
-          pos.longitude,
-          source: 'auto_resume_refresh',
-          areaId: areaId, capturedAt: pos.timestamp,
-        );
-        print("📍 [AutoUpdate] تم تحديث الموقع في الخلفية بالـ GPS (تحرك ${distance.toStringAsFixed(0)}م)");
-
-        // إشعار التطبيق بإعادة حساب التسعيرة إذا لزم الأمر
-        _triggerAppRefresh();
-      }
-    } catch (e) {
-      print("⚠️ [AutoUpdate] فشل التحديث الصامت: $e");
-    } finally {
-      _isUpdating = false;
-    }
-  }
-
-  static void _triggerAppRefresh() {
-    // بما أن شاشات المنيو والسلة تقرأ من SharedPreferences عند الفتح،
-    // فإن تحديث الموقع هنا يكفي لضمان دقة السعر عند الدخول التالي لأي شاشة.
-    // يمكن إضافة: Provider.of<DeliveryConfigProvider>(...).notifyListeners(); إذا أردت تحديث فوري
+    try { await DeliveryLocationSession.warmUp(force: true); } catch (_) {}
   }
 }
+
 // =========================================================
 // 🎡 كلاس رسم عجلة الحظ برمجياً (Native CustomPaint)
 // =========================================================
@@ -10634,9 +10561,11 @@ class _MapLocationPickerState extends State<MapLocationPicker>
   bool _autoLocated = false;
   bool _manualMode = false;
   bool _userChoseManual = false;
+  bool _resumeLocationSettings = false;
+  bool _hasAreaContext = false;
 
   double _currentZoom = 14.0;
-  final double _minAllowedZoom = 14.0;
+  final double _minAllowedZoom = 16.0;
 
   AnimationController? _pulseController;
 
@@ -10651,6 +10580,7 @@ class _MapLocationPickerState extends State<MapLocationPicker>
         widget.initialLat != 0.0 &&
         widget.initialLng != 0.0) {
       _selectedPoint = ml.LatLng(widget.initialLat!, widget.initialLng!);
+      _hasAreaContext = true;
       _userChoseManual = true;
       _manualMode = true;
 
@@ -10684,12 +10614,11 @@ class _MapLocationPickerState extends State<MapLocationPicker>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
-    if (state == AppLifecycleState.resumed) {
-      if (!_isLocating && !_autoLocated && !_userChoseManual) {
-        Future.delayed(const Duration(seconds: 1), () {
-          if (mounted) _tryAutoDetectLocation(isUserInitiated: false);
-        });
-      }
+    if (state == AppLifecycleState.resumed && _resumeLocationSettings) {
+      _resumeLocationSettings = false;
+      Future.delayed(const Duration(milliseconds: 500), () {
+        if (mounted) _tryAutoDetectLocation(fromSettings: true);
+      });
     }
   }
 
@@ -10720,7 +10649,11 @@ class _MapLocationPickerState extends State<MapLocationPicker>
     }
 
     if (mounted) {
-      setState(() => _selectedPoint = cityPoint);
+      setState(() {
+        _selectedPoint = cityPoint;
+        _hasAreaContext = true;
+        _manualMode = true;
+      });
 
       if (_isMapReady && _mapController != null) {
         _mapController!.animateCamera(
@@ -10733,9 +10666,9 @@ class _MapLocationPickerState extends State<MapLocationPicker>
   void _showCitySelectionDialog() {
     showDialog(
       context: context,
-      barrierDismissible: false,
+      barrierDismissible: true,
       builder: (ctx) => WillPopScope(
-        onWillPop: () async => false,
+        onWillPop: () async => true,
         child: AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
           title: const Row(
@@ -10822,192 +10755,59 @@ class _MapLocationPickerState extends State<MapLocationPicker>
     _tryAutoDetectLocation(isUserInitiated: false);
   }
 
-  Future<void> _tryAutoDetectLocation({bool isUserInitiated = false}) async {
-    if (!isUserInitiated && _userChoseManual) return;
-
-    if (_isLocating) return;
-    setState(() {
-      _isLocating = true;
-      _manualMode = false;
-    });
-
+  Future<void> _tryAutoDetectLocation({
+    bool isUserInitiated = false, bool fromSettings = false,
+  }) async {
+    if (!mounted || _isLocating || _isSaving) return;
+    if (!isUserInitiated && !fromSettings && _userChoseManual) return;
+    setState(() => _isLocating = true);
     try {
-      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) {
-        _handleGpsDisabled();
-        return;
+      VerifiedDeliveryLocation? fix;
+      if (isUserInitiated) {
+        final result = await DeliveryLocationUi.requestCurrent(context,
+          allowMap: false, onSettings: () => _resumeLocationSettings = true);
+        if (result.action != DeliveryGpsAction.settings) _resumeLocationSettings = false;
+        fix = result.fix;
+      } else {
+        fix = await DeliveryLocationSession.measure(force: fromSettings);
       }
-
-      LocationPermission permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-      }
-
-      if (permission == LocationPermission.denied ||
-          permission == LocationPermission.deniedForever) {
-        _handlePermissionDenied();
-        return;
-      }
-
-      Position position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 20),
-      );
-
-      if (mounted) {
+      if (!mounted) return;
+      final acquired = fix;
+      if (acquired != null) {
         setState(() {
-          _selectedPoint = ml.LatLng(position.latitude, position.longitude);
+          _selectedPoint = ml.LatLng(acquired.latitude, acquired.longitude);
+          _hasAreaContext = true;
           _autoLocated = true;
           _manualMode = false;
-          _isLocating = false;
           _userChoseManual = false;
           _currentZoom = 17.0;
         });
-
         if (_isMapReady && _mapController != null) {
-          _mapController!.animateCamera(
-              ml.CameraUpdate.newLatLngZoom(_selectedPoint, 17.0)
-          );
+          await _mapController!.animateCamera(
+            ml.CameraUpdate.newLatLngZoom(_selectedPoint, 17.0));
         }
-        HapticFeedback.mediumImpact();
-        _showSuccessAndClose(position);
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() => _isLocating = false);
-
-        if (e is TimeoutException) {
-          _showModernToast(
-              '⌛ انتهى وقت البحث. يرجى التأكد من وقوفك في مكان مكشوف أو التحديد يدوياً.',
-              isError: true
-          );
-        } else {
-          _showModernToast(
-              '⚠️ تعذر التقاط إحداثيات الـ GPS بدقة، يرجى التحديد يدوياً.',
-              isError: true
-          );
+      } else {
+        // Approximate GPS can orient the map, but cannot price an order.
+        final hint = DeliveryLocationSession.lastMapHint;
+        final age = hint == null ? null : DateTime.now().difference(hint.timestamp);
+        if (!_userChoseManual && hint != null && age != null &&
+            !age.isNegative && age <= const Duration(minutes: 1)) {
+          setState(() {
+            _selectedPoint = ml.LatLng(hint.latitude, hint.longitude);
+            _hasAreaContext = true;
+          });
+          if (_isMapReady && _mapController != null) {
+            await _mapController!.animateCamera(
+              ml.CameraUpdate.newLatLngZoom(_selectedPoint, 16.0));
+          }
         }
-        setState(() {
-          _manualMode = true;
-          _userChoseManual = true;
-        });
+        if (mounted) setState(() { _manualMode = true; _autoLocated = false; });
       }
+    } catch (_) {
+      if (mounted) setState(() { _manualMode = true; _autoLocated = false; });
+    } finally {
+      if (mounted) setState(() => _isLocating = false);
     }
-  }
-
-  void _handleGpsDisabled() {
-    setState(() => _isLocating = false);
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Row(
-          children: [
-            Icon(Icons.location_off, color: Colors.blueAccent),
-            SizedBox(width: 10),
-            Text('خدمة الموقع معطلة')
-          ],
-        ),
-        content: const Text(
-            'يرجى تفعيل GPS ومنح الإذن لكي نتمكن من تحديد موقعك بدقة.'
-        ),
-        actions: [
-          TextButton(
-              onPressed: () {
-                Navigator.pop(_);
-                setState(() {
-                  _manualMode = true;
-                  _userChoseManual = true;
-                });
-              },
-              child: const Text('تحديد يدوي')
-          ),
-          ElevatedButton.icon(
-            onPressed: () async {
-              Navigator.pop(_);
-              await Geolocator.openLocationSettings();
-            },
-            icon: const Icon(Icons.settings),
-            label: const Text('تفعيل الإعدادات'),
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.orange),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _handlePermissionDenied() {
-    setState(() => _isLocating = false);
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Row(
-          children: [
-            Icon(Icons.lock, color: Colors.red),
-            SizedBox(width: 10),
-            Text('الصلاحية مرفوضة')
-          ],
-        ),
-        content: const Text(
-            'لم تمنح صلاحية الموقع للتطبيق. يرجى فتح الإعدادات ومنح الصلاحية.'
-        ),
-        actions: [
-          TextButton(
-              onPressed: () {
-                Navigator.pop(_);
-                setState(() {
-                  _manualMode = true;
-                  _userChoseManual = true;
-                });
-              },
-              child: const Text('تحديد يدوي')
-          ),
-          ElevatedButton(
-              onPressed: () async {
-                Navigator.pop(_);
-                await Geolocator.openAppSettings();
-              },
-              child: const Text('فتح الإعدادات'),
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.red)
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showSuccessAndClose(Position position) async {
-    Fluttertoast.showToast(
-        msg: "✅ تم تحديد موقعك بنجاح بدقة عالية",
-        toastLength: Toast.LENGTH_SHORT,
-        gravity: ToastGravity.CENTER,
-        backgroundColor: Colors.green.shade600,
-        textColor: Colors.white
-    );
-
-    final prefs = await SharedPreferences.getInstance();
-    int areaId = prefs.getInt('selectedAreaId') ?? 0;
-
-    await LocationService.saveLocation(
-        position.latitude,
-        position.longitude,
-        source: 'auto_gps',
-        areaId: areaId, capturedAt: position.timestamp
-    );
-
-    Future.delayed(const Duration(milliseconds: 600), () {
-      if (mounted) {
-        Navigator.pop(context, {
-          'lat': position.latitude,
-          'lng': position.longitude,
-          'source': 'auto_gps'
-        });
-      }
-    });
   }
 
   void _showModernToast(String msg, {bool isError = false}) {
@@ -11036,68 +10836,33 @@ class _MapLocationPickerState extends State<MapLocationPicker>
 
   // 🔥 دالة الحفظ مع الانتظار
   Future<void> _confirmAndSaveLocation() async {
-    if (_manualMode && _currentZoom < _minAllowedZoom) {
-      _showModernToast(
-          'عذراً، أنت بعيد جداً! يرجى تقريب الخريطة (Zoom in) لاختيار منزلك بدقة.',
-          isError: true
-      );
+    if (!mounted || _isSaving || _isLocating) return;
+    if (!_isMapReady || _mapController == null) {
+      _showModernToast('انتظر فتح الخريطة، ثم حدد عنوانك.', isError: true);
       return;
     }
-
-    // 🔥 إظهار حالة الانتظار
+    if (!_hasAreaContext) { _showCitySelectionDialog(); return; }
     setState(() => _isSaving = true);
-
     try {
-      ml.LatLng finalPoint = _selectedPoint;
-
-      // 🔥 استخدام queryCameraPosition() للحصول على الموقع الدقيق
-      if (_mapController != null) {
-        final cameraPosition = await _mapController!.queryCameraPosition();
-        if (cameraPosition != null) {
-          finalPoint = cameraPosition.target;
-          // تحديث النقطة المحدثة
-          setState(() => _selectedPoint = finalPoint);
-        }
+      final camera = await _mapController!.queryCameraPosition();
+      if (!mounted) return;
+      if (camera == null || camera.zoom < _minAllowedZoom) {
+        _showModernToast('قرّب الخريطة وضع الدبوس على باب المنزل.', isError: true);
+        return;
       }
-
-      bool isValid = (finalPoint.latitude != 0.0 && finalPoint.longitude != 0.0);
-
-      if (isValid) {
-        final prefs = await SharedPreferences.getInstance();
-        int areaId = prefs.getInt('selectedAreaId') ?? 0;
-
-        // 🔥 حفظ الموقع مع الانتظار
-        await LocationService.saveLocation(
-          finalPoint.latitude,
-          finalPoint.longitude,
-          source: _autoLocated ? 'auto_gps' : 'manual_map',
-          areaId: areaId,
-        );
-
-        // انتظار قصير للتأكد من الحفظ
-        await Future.delayed(const Duration(milliseconds: 300));
-
-        if (mounted) {
-          setState(() => _isSaving = false);
-          Navigator.pop(context, {
-            'lat': finalPoint.latitude,
-            'lng': finalPoint.longitude,
-            'source': _autoLocated ? 'auto_gps' : 'manual_map',
-          });
-        }
-      } else {
-        setState(() => _isSaving = false);
-        _showModernToast(
-            'تعذر التقاط الإحداثيات. يرجى تحريك الخريطة قليلاً ثم الضغط على تأكيد مرة أخرى.',
-            isError: true
-        );
+      final pin = VerifiedDeliveryLocation.confirmedPin(
+        camera.target.latitude, camera.target.longitude);
+      if (pin == null) {
+        _showModernToast('اختر عنواناً صحيحاً على الخريطة.', isError: true);
+        return;
       }
-    } catch (e) {
-      print('❌ Error saving location: $e');
-      if (mounted) {
-        setState(() => _isSaving = false);
-        _showModernToast('حدث خطأ أثناء الحفظ. حاول مجدداً.', isError: true);
-      }
+      await DeliveryLocationSession.select(pin);
+      if (!mounted) return;
+      Navigator.pop(context, {'lat': pin.latitude, 'lng': pin.longitude, 'source': pin.source});
+    } catch (_) {
+      if (mounted) _showModernToast('تعذر حفظ العنوان. حاول مرة أخرى.', isError: true);
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
     }
   }
 
@@ -11124,7 +10889,8 @@ class _MapLocationPickerState extends State<MapLocationPicker>
             },
             onCameraMove: _onCameraMove,
             onCameraIdle: _onCameraIdle,
-            myLocationEnabled: true,
+            // Native location layer must not require permission for manual maps.
+            myLocationEnabled: false,
             myLocationTrackingMode: ml.MyLocationTrackingMode.none,
             compassEnabled: false,
             logoViewMargins: const Point(-100, -100),
@@ -11262,7 +11028,7 @@ class _MapLocationPickerState extends State<MapLocationPicker>
                         Expanded(
                           child: Text(
                             _autoLocated
-                                ? '✅ تم تحديد موقعك تلقائياً بدقة'
+                                ? 'راجع الدبوس ثم أكد عنوان التوصيل'
                                 : (_manualMode
                                 ? '📍 تم تحديد الموقع يدوياً (اسحب الخريطة)'
                                 : '🔄 جاري انتظار تحديد الموقع...'),
@@ -11320,7 +11086,7 @@ class _MapLocationPickerState extends State<MapLocationPicker>
                       width: double.infinity,
                       height: 55,
                       child: ElevatedButton.icon(
-                        onPressed: _isSaving ? null : _confirmAndSaveLocation,
+                        onPressed: (_isSaving || _isLocating || !_isMapReady) ? null : _confirmAndSaveLocation,
                         icon: _isSaving
                             ? const SizedBox(
                           width: 20,

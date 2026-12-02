@@ -22,6 +22,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:facebook_app_events/facebook_app_events.dart';
 
 import '../../beytei_re/re.dart';
+import '../../services/verified_delivery_location.dart';
 import '../../chat/chatsupport.dart';
 import '../../doctore/medical_home_screen.dart';
 import '../../taxi/lib/main.dart';
@@ -65,116 +66,48 @@ class LocationService {
   static const String LOCATION_SOURCE_KEY = 'shared_location_source';
   static const String LOCATION_TIMESTAMP_KEY = 'shared_location_timestamp';
   static const int LOCATION_MAX_AGE_HOURS = 24;
-
   static bool isManualSource(String source) => source.contains('manual');
-
   static bool validCoordinates(double lat, double lng) =>
-      lat.isFinite && lng.isFinite &&
-          lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 &&
-          !(lat == 0 && lng == 0);
-
-  /// كل موقع GPS جديد ناجح يصبح الموقع الأساسي؛ اليدوي بديل عند تعذر GPS.
-  /// تُحفَظ الإحداثيات التلقائية منفصلة أيضاً للاستخدام عند الحاجة.
-  /// إذا كان استدعاء آخر يحتاج الحفاظ على التحديد اليدوي يمكنه وضع
-  /// replaceManual: false، لكن صفحة الرئيسية تختار GPS التلقائي دائماً.
-  static Future<bool> saveLocation(
-      double lat,
-      double lng, {
-        String source = 'auto',
-        bool replaceManual = true,
-        DateTime? capturedAt,
-      }) async {
-    if (!validCoordinates(lat, lng)) return false;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final stamp = (capturedAt ?? DateTime.now()).millisecondsSinceEpoch;
-      final isGps = !isManualSource(source);
-
-      if (isGps) {
-        await prefs.setDouble('last_detected_gps_latitude', lat);
-        await prefs.setDouble('last_detected_gps_longitude', lng);
-        await prefs.setInt('last_detected_gps_timestamp', stamp);
-      }
-
-      final previous = prefs.getString(LOCATION_SOURCE_KEY) ?? '';
-      if (isGps && !replaceManual && isManualSource(previous)) {
-        return true;
-      }
-      // An older cached GPS result must not overwrite a newer position.
-      final previousStamp = prefs.getInt(LOCATION_TIMESTAMP_KEY);
-      if (isGps && !isManualSource(previous) &&
-          previousStamp != null && stamp < previousStamp) return true;
-
-      await prefs.setDouble(LAT_KEY, lat);
-      await prefs.setDouble(LNG_KEY, lng);
-      await prefs.setString(LOCATION_SOURCE_KEY, source);
-      await prefs.setInt(LOCATION_TIMESTAMP_KEY, stamp);
-      return true;
-    } catch (e) {
-      debugPrint('⚠️ Location save failed: $e');
-      return false;
-    }
-  }
+      VerifiedDeliveryLocation.validCoordinates(lat, lng);
 
   static Future<({double lat, double lng, String source, bool isExpired})?>
   getSavedLocation() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final lat = prefs.getDouble(LAT_KEY);
-      final lng = prefs.getDouble(LNG_KEY);
-      final source = prefs.getString(LOCATION_SOURCE_KEY) ?? 'unknown';
-      final timestamp = prefs.getInt(LOCATION_TIMESTAMP_KEY);
-      if (lat == null || lng == null || !validCoordinates(lat, lng)) {
-        return null;
-      }
-      final isExpired = timestamp == null ||
-          DateTime.now().difference(
-            DateTime.fromMillisecondsSinceEpoch(timestamp),
-          ) > const Duration(hours: LOCATION_MAX_AGE_HOURS);
-      return (lat: lat, lng: lng, source: source, isExpired: isExpired);
-    } catch (e) {
-      debugPrint('⚠️ Location read failed: $e');
-      return null;
-    }
+    await DeliveryLocationSession.load();
+    final fix = DeliveryLocationSession.selected;
+    if (fix == null) return null;
+    return (lat: fix.latitude, lng: fix.longitude, source: fix.source,
+      isExpired: !fix.isUsableAt(DateTime.now()));
   }
 
-  /// محاولة تقريبية في الخلفية، وليست انتظاراً للتنقل.
-  /// مهلة 3 ثوانٍ حد لتوفير البطارية فقط، لا يراها المستخدم ولا ينتظرها.
+  // Compatibility for legacy callers. Never restore or invent an automatic fix.
+  static Future<bool> saveLocation(double lat, double lng, {
+    String source = 'auto', bool replaceManual = true, DateTime? capturedAt,
+  }) async {
+    if (isManualSource(source)) {
+      final pin = VerifiedDeliveryLocation.confirmedPin(lat, lng);
+      if (pin == null) return false;
+      await DeliveryLocationSession.select(pin);
+      return true;
+    }
+    await DeliveryLocationSession.load();
+    if (!replaceManual && DeliveryLocationSession.selected?.isManual == true) return true;
+    final fix = DeliveryLocationSession.lastDevice;
+    if (fix == null || !fix.isUsableAt(DateTime.now()) ||
+        fix.latitude != lat || fix.longitude != lng) return false;
+    await DeliveryLocationSession.select(fix);
+    return true;
+  }
+
   static Future<Position?> tryAutoDetectSilent({
     Duration timeout = const Duration(seconds: 3),
   }) async {
-    try {
-      if (!await Geolocator.isLocationServiceEnabled()) return null;
-      final permission = await Geolocator.checkPermission();
-      if (permission != LocationPermission.whileInUse &&
-          permission != LocationPermission.always) return null;
-      return await Geolocator.getCurrentPosition(
-        locationSettings: LocationSettings(
-          accuracy: LocationAccuracy.low,
-          timeLimit: timeout,
-        ),
-      ).timeout(timeout);
-    } catch (e) {
-      debugPrint('📍 Approximate GPS unavailable: $e');
-      return null;
-    }
+    final fix = await DeliveryLocationSession.measure(force: true);
+    final hint = DeliveryLocationSession.lastMapHint;
+    return fix != null && hint?.timestamp == fix.capturedAt ? hint : null;
   }
 
-  /// آخر موقع تلقائي معروف حديث يُستخدم مبدئياً دون انتظار GPS جديد.
-  /// لا نعد موقعاً عمره ساعات وجهة توصيل حالية.
-  static Future<Position?> recentLastKnownLocation() async {
-    try {
-      final position = await Geolocator.getLastKnownPosition();
-      if (position == null ||
-          !validCoordinates(position.latitude, position.longitude) ||
-          !position.accuracy.isFinite || position.accuracy <= 0) return null;
-      final age = DateTime.now().difference(position.timestamp);
-      if (age.isNegative || age > const Duration(minutes: 10)) return null;
-      return position;
-    } catch (_) {
-      return null;
-    }
-  }
+  // Legacy symbol retained; no disk/OS last-known fix is used for delivery.
+  static Future<Position?> recentLastKnownLocation() async => null;
 }
 
 // =======================================================================
@@ -218,17 +151,18 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
   bool _locationDialogOpen = false;
   bool _isLocationTimerBusy = false;
   ({double lat, double lng, String source, bool isExpired})? _savedLocation;
-  Future<bool>? _gpsRequestInProgress;
   Timer? _backgroundLocationTimer;
   Timer? _firstPermissionWatcher;
-  DateTime? _lastPermissionGpsAttempt;
   int _firstPermissionChecks = 0;
   bool _permissionWatcherTickBusy = false;
+  bool _resumeExplicitGps = false;
+  bool _explicitGpsBusy = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    DeliveryLocationSession.changes.addListener(_syncLocationIndicator);
     _initializeApp();
   }
 
@@ -237,7 +171,12 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed) {
       // يشمل العودة من نافذة صلاحيات Android أو من إعدادات التطبيق.
-      _checkLocationSilently();
+      if (_resumeExplicitGps) {
+        _resumeExplicitGps = false;
+        unawaited(_resumeGpsFromSettings());
+      } else {
+        _checkLocationSilently();
+      }
       _watchInitialLocationPermission();
     } else {
       // هذه ليست خدمة GPS تعمل بعد مغادرة التطبيق.
@@ -249,6 +188,7 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    DeliveryLocationSession.changes.removeListener(_syncLocationIndicator);
     _backgroundLocationTimer?.cancel();
     _firstPermissionWatcher?.cancel();
     super.dispose();
@@ -279,6 +219,12 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
     final stored = await LocationService.getSavedLocation();
     if (!mounted || _openedAnySection || _autoLocationPromptShown ||
         _locationDialogOpen || stored != null) return;
+    // A permitted phone is still acquiring GPS in parallel. Do not interrupt
+    // the user with a location dialog during that measurement.
+    try {
+      if (DeliveryLocationSession.hasPermission(await Geolocator.checkPermission())) return;
+    } catch (_) {}
+    if (!mounted || _openedAnySection || _locationDialogOpen) return;
     _autoLocationPromptShown = true;
     _showLocationPickerDialog(null);
   }
@@ -340,90 +286,57 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
   // 📍 الموقع: التحديث الصامت مستقل تماماً عن فتح أي قسم
   // =======================================================================
 
-  Future<void> _checkLocationSilently() async {
-    // اعرض أي إحداثيات محفوظة فوراً دون تحميل يحجب الشاشة.
-    final stored = await LocationService.getSavedLocation();
+  void _syncLocationIndicator() {
     if (!mounted) return;
-    setState(() => _savedLocation = stored);
-    _startSilentBackgroundLocationUpdates();
-    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed ||
-        WidgetsBinding.instance.lifecycleState == null) {
-      // لا تنتظر GPS إطلاقاً في هذه الدالة ولا تُظهر مؤشر التحميل.
-      unawaited(_captureAndSaveCurrentLocation(
-        requestPermission: false, showFeedback: false, showLoading: false,
-      ));
-    }
+    final fix = DeliveryLocationSession.selected;
+    setState(() {
+      _savedLocation = fix == null ? null : (
+        lat: fix.latitude, lng: fix.longitude, source: fix.source,
+        isExpired: !fix.isUsableAt(DateTime.now()),
+      );
+    });
   }
 
-  /// عند أول تثبيت يبدأ main.dart بطلب الأذونات بالتسلسل.
-  /// قد يكون الموقع مرفوضاً في هذه اللحظة ثم يوافق عليه المستخدم بعد ثوانٍ.
-  /// نفحص حالة الإذن مدة محدودة ونلتقط GPS مباشرة بعد السماح، دون خروج/دخول.
+  Future<void> _checkLocationSilently() async {
+    try {
+      await DeliveryLocationSession.load();
+      if (!mounted) return;
+      _syncLocationIndicator();
+      _startSilentBackgroundLocationUpdates();
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed ||
+          WidgetsBinding.instance.lifecycleState == null) {
+        unawaited(DeliveryLocationSession.warmUp(
+          follow: ModalRoute.of(context)?.isCurrent == true, force: true,
+        ));
+      }
+    } catch (_) {}
+  }
+
+  // main.dart can grant the first permission after this page has appeared.
+  // Observe it without reopening permission prompts or blocking navigation.
   void _watchInitialLocationPermission() {
     _firstPermissionWatcher?.cancel();
     _firstPermissionChecks = 0;
-    _firstPermissionWatcher = Timer.periodic(
-      const Duration(seconds: 2),
-          (timer) async {
-        if (!mounted) {
-          timer.cancel();
-          return;
-        }
-        if (WidgetsBinding.instance.lifecycleState != null &&
-            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
-          return;
-        }
-        _firstPermissionChecks++;
-        if (_firstPermissionChecks >= 45) {
-          timer.cancel(); // متابعة منح الإذن لأول تشغيل، دون منع أي تنقل.
-          return;
-        }
-        if (_gpsRequestInProgress != null || _permissionWatcherTickBusy) return;
-        _permissionWatcherTickBusy = true;
-        try {
-          final latest = await LocationService.getSavedLocation();
-          if (!mounted) return;
-          if (latest != null &&
-              (_savedLocation == null ||
-                  latest.lat != _savedLocation!.lat ||
-                  latest.lng != _savedLocation!.lng ||
-                  latest.source != _savedLocation!.source)) {
-            setState(() => _savedLocation = latest);
-          }
-          // إحداثيات GPS محفوظة الآن بواسطة main.dart أو هذه الصفحة.
-          // إذا كانت حديثة، لا نعيد طلب GPS بلا داعٍ.
-          if (latest != null && !LocationService.isManualSource(latest.source) &&
-              !latest.isExpired) {
-            final prefs = await SharedPreferences.getInstance();
-            final stamp = prefs.getInt(LocationService.LOCATION_TIMESTAMP_KEY);
-            if (stamp != null &&
-                DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(stamp)) <
-                    const Duration(minutes: 2)) {
-              timer.cancel();
-              _startSilentBackgroundLocationUpdates();
-              return;
-            }
-          }
-          if (!await Geolocator.isLocationServiceEnabled()) return;
-          final permission = await Geolocator.checkPermission();
-          if (permission != LocationPermission.whileInUse &&
-              permission != LocationPermission.always) return;
-          final now = DateTime.now();
-          if (_lastPermissionGpsAttempt != null &&
-              now.difference(_lastPermissionGpsAttempt!) <
-                  const Duration(seconds: 10)) return;
-          _lastPermissionGpsAttempt = now;
-          final ok = await _captureAndSaveCurrentLocation(
-            requestPermission: false, showFeedback: false,
-            showLoading: false,
-          );
-          if (ok) timer.cancel();
-        } catch (e) {
-          debugPrint('⚠️ GPS permission watcher: $e');
-        } finally {
-          _permissionWatcherTickBusy = false;
-        }
-      },
-    );
+    _firstPermissionWatcher = Timer.periodic(const Duration(seconds: 2), (timer) async {
+      if (!mounted || ++_firstPermissionChecks >= 45) {
+        timer.cancel();
+        return;
+      }
+      if (_permissionWatcherTickBusy || _explicitGpsBusy ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+      _permissionWatcherTickBusy = true;
+      try {
+        if (!DeliveryLocationSession.hasPermission(await Geolocator.checkPermission())) return;
+        if (!mounted) return;
+        final fix = await DeliveryLocationSession.warmUp(
+          follow: ModalRoute.of(context)?.isCurrent == true,
+        );
+        if (fix != null) timer.cancel();
+      } catch (_) {
+      } finally {
+        _permissionWatcherTickBusy = false;
+      }
+    });
   }
 
   /// لا GPS ولا فحص أذونات ولا انتظار SharedPreferences عند الضغط.
@@ -442,367 +355,94 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
   }
 
   /// تحديث GPS في الواجهة فقط وبصمت، من دون إجبار أي قسم على الانتظار.
-  /// GPS الجديد يحل محل اختيار الموقع اليدوي المؤقت في الرئيسية؛ لا يمس عرض طلب مكتمل.
+  /// لا يستبدل GPS عنواناً يدوياً أو عنواناً حُسبت عليه تسعيرة.
   void _startSilentBackgroundLocationUpdates() {
     _backgroundLocationTimer?.cancel();
     if (WidgetsBinding.instance.lifecycleState != null &&
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
-    _backgroundLocationTimer = Timer.periodic(
-      const Duration(minutes: 4),
-          (_) async {
-        if (!mounted || _isLocationTimerBusy || _gpsRequestInProgress != null ||
-            (WidgetsBinding.instance.lifecycleState != null &&
-                WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)) return;
-        _isLocationTimerBusy = true;
-        try {
-          await _captureAndSaveCurrentLocation(
-            requestPermission: false, showFeedback: false, showLoading: false,
-          );
-        } finally {
-          _isLocationTimerBusy = false;
-        }
-      },
-    );
+    _backgroundLocationTimer = Timer.periodic(const Duration(minutes: 2), (_) async {
+      if (!mounted || _isLocationTimerBusy || _explicitGpsBusy ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+      _isLocationTimerBusy = true;
+      try {
+        await DeliveryLocationSession.warmUp(follow: true, force: true);
+      } finally {
+        _isLocationTimerBusy = false;
+        _syncLocationIndicator();
+      }
+    });
   }
 
-  /// نعيد استخدام الطلب الجاري بدلاً من بدء جلبين GPS في اللحظة نفسها.
-  Future<bool> _captureAndSaveCurrentLocation({
-    required bool requestPermission,
-    bool showFeedback = true,
-    bool showLoading = true,
-  }) async {
-    if (_gpsRequestInProgress != null) {
-      final previous = await _gpsRequestInProgress!;
-      // نتيجة ناجحة من العملية الصامتة تعني أن GPS محفوظ وجاهز؛ لا نعيد انتظاره.
-      if (previous || !requestPermission) return previous;
-    }
-    final future = _performGpsCapture(
-      requestPermission: requestPermission,
-      showFeedback: showFeedback,
-      showLoading: showLoading,
-    );
-    _gpsRequestInProgress = future;
-    try {
-      return await future;
-    } finally {
-      if (identical(_gpsRequestInProgress, future)) {
-        _gpsRequestInProgress = null;
-      }
-    }
-  }
-
-  Future<bool> _performGpsCapture({
-    required bool requestPermission,
-    required bool showFeedback,
-    required bool showLoading,
-  }) async {
-    if (!mounted) return false;
-    // أي مؤشر تحميل هنا يظهر فقط إذا ضغط الزبون بنفسه «موقعي الحالي».
-    // كل تحديث تلقائي في الواجهة يعمل بصمت وبشكل مستقل عن التنقل.
-    if (showLoading) setState(() => _isCheckingLocation = true);
-    try {
-      if (!await Geolocator.isLocationServiceEnabled()) {
-        if (showFeedback) _showSnackBar('GPS مطفأ، يمكنك اختيار الموقع من الخريطة.');
-        return false;
-      }
-      var permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied && requestPermission) {
-        permission = await Geolocator.requestPermission();
-      }
-      if (permission != LocationPermission.whileInUse &&
-          permission != LocationPermission.always) {
-        if (showFeedback) _showSnackBar('اسمح بالموقع أو اختر عنوانك من الخريطة.');
-        return false;
-      }
-
-      bool storedSomeGps = false;
-
-      // 1) ابدأ بآخر GPS حديث دون انتظار نتيجة مستشعر جديد.
-      final cached = await LocationService.recentLastKnownLocation();
-      if (cached != null && mounted) {
-        storedSomeGps = await LocationService.saveLocation(
-          cached.latitude, cached.longitude,
-          source: 'auto_recent', replaceManual: requestPermission,
-          capturedAt: cached.timestamp,
-        );
-        if (storedSomeGps && mounted) {
-          final saved = await LocationService.getSavedLocation();
-          if (saved != null) setState(() => _savedLocation = saved);
-        }
-      }
-
-      // 2) حسّن الموقع بصمت بدقة LOW، ولا تطلب HIGH/BEST.
-      // المهلة هنا 3 ثوانٍ داخل مهمة خلفية فقط ولا علاقة لها بسرعة فتح الأقسام.
-      final current = await LocationService.tryAutoDetectSilent(
-        timeout: const Duration(seconds: 3),
-      );
-      if (!mounted) return storedSomeGps;
-
-      if (current != null && current.accuracy.isFinite && current.accuracy > 0 &&
-          LocationService.validCoordinates(current.latitude, current.longitude) &&
-          !DateTime.now().difference(current.timestamp).isNegative &&
-          DateTime.now().difference(current.timestamp) <= const Duration(minutes: 1)) {
-        final saved = await LocationService.saveLocation(
-          current.latitude, current.longitude,
-          source: 'auto_gps', replaceManual: requestPermission,
-          capturedAt: current.timestamp,
-        );
-        if (saved && mounted) {
-          final latest = await LocationService.getSavedLocation();
-          if (latest != null) setState(() => _savedLocation = latest);
-          _firstPermissionWatcher?.cancel();
-          return true;
-        }
-      }
-
-      if (storedSomeGps) {
-        _firstPermissionWatcher?.cancel();
-        return true;
-      }
-      if (showFeedback) _showSnackBar('لم يتوفر موقع تلقائي الآن. اختره من الخريطة.');
-      return false;
-    } catch (e) {
-      debugPrint('⚠️ Quick GPS failed: $e');
-      if (showFeedback) _showSnackBar('تعذر تحديد الموقع حالياً. يمكنك اختياره من الخريطة.');
-      return false;
-    } finally {
-      if (mounted && showLoading) setState(() => _isCheckingLocation = false);
-    }
-  }
-
-  // =======================================================================
-  // 🗺️ حوار اختيار عنوان التوصيل
-  // =======================================================================
-  void _showLocationPickerDialog(VoidCallback? onSuccessNavigation) {
-    if (!mounted || _locationDialogOpen) return;
+  Future<void> _showLocationPickerDialog(VoidCallback? onSuccessNavigation) async {
+    if (!mounted || _locationDialogOpen || _explicitGpsBusy) return;
     _locationDialogOpen = true;
-    unawaited(showDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      builder: (ctx) => Dialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25)),
-        backgroundColor: Colors.transparent,
-        child: Container(
-          padding: const EdgeInsets.all(2),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Colors.orange, Colors.deepOrange],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            borderRadius: BorderRadius.circular(25),
-          ),
-          child: Container(
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(23),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(vertical: 20),
-                  decoration: const BoxDecoration(
-                    color: Colors.orange,
-                    borderRadius: BorderRadius.only(
-                      topLeft: Radius.circular(23),
-                      topRight: Radius.circular(23),
-                    ),
-                  ),
-                  child: const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.location_on_rounded, color: Colors.white, size: 28),
-                      SizedBox(width: 10),
-                      Text('تحديد موقع التوصيل',
-                          style: TextStyle(color: Colors.white, fontSize: 18,
-                              fontWeight: FontWeight.bold)),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(25),
-                  child: Column(
-                    children: [
-                      const Text(
-                        'اختر موقعك تلقائياً أو حدده على الخريطة لحساب التوصيل. يمكنك تصفح الأقسام الآن وتحديده لاحقاً.',
-                        style: TextStyle(fontSize: 15, height: 1.6,
-                            color: Colors.grey),
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 25),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () async {
-                                Navigator.pop(ctx);
-                                final success = await _handleManualLocationPick();
-                                if (success && onSuccessNavigation != null && mounted) {
-                                  onSuccessNavigation();
-                                }
-                              },
-                              icon: const Icon(Icons.map, color: Colors.orange),
-                              label: const Text('من الخريطة',
-                                  style: TextStyle(color: Colors.orange)),
-                              style: OutlinedButton.styleFrom(
-                                side: const BorderSide(color: Colors.orange),
-                                padding: const EdgeInsets.symmetric(vertical: 12),
-                                shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12)),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: ElevatedButton.icon(
-                              onPressed: () async {
-                                Navigator.pop(ctx);
-                                await _requestLocationWithPermission(onSuccessNavigation);
-                              },
-                              icon: const Icon(Icons.my_location),
-                              label: const Text('موقعي الحالي'),
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.orange,
-                                foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(vertical: 12),
-                                shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12)),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 15),
-                      TextButton(
-                        onPressed: () => Navigator.pop(ctx),
-                        child: const Text('لاحقاً',
-                            style: TextStyle(color: Colors.grey, fontSize: 14)),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ).whenComplete(() {
-      _locationDialogOpen = false;
-    }));
-  }
-
-  /// اختيار «موقعي الحالي» فقط هو الذي يطلب صلاحية الموقع من Android/iOS.
-  /// عند رفض الإذن أو توقف GPS تظهر خيارات الإعدادات والخريطة فوراً.
-  Future<void> _requestLocationWithPermission(
-      VoidCallback? onSuccessNavigation) async {
-    if (!mounted) return;
+    String? action;
     try {
-      var permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-      }
-      if (!mounted) return;
-      if (permission != LocationPermission.whileInUse &&
-          permission != LocationPermission.always) {
-        await _showLocationRecoveryDialog(
-          'يرجى السماح لمنصة بيتي بالوصول إلى الموقع، أو اختيار عنوانك على الخريطة.',
-          onSuccessNavigation,
-        );
-        return;
-      }
-
-      if (!await Geolocator.isLocationServiceEnabled()) {
-        if (!mounted) return;
-        await _showLocationRecoveryDialog(
-          'خدمة الموقع GPS متوقفة. فعّل الموقع من إعدادات الهاتف أو اختر موقعك يدوياً.',
-          onSuccessNavigation,
-          gpsDisabled: true,
-        );
-        return;
-      }
-      final ok = await _captureAndSaveCurrentLocation(
-        requestPermission: false,
-        showFeedback: false,
-        showLoading: true,
-      );
-      if (!mounted) return;
-      if (ok) {
-        if (onSuccessNavigation != null) onSuccessNavigation();
-        return;
-      }
-      await _showLocationRecoveryDialog(
-        'لم نتمكن من تحديد الموقع التلقائي الآن. يمكنك إعادة المحاولة أو اختيار موقعك من الخريطة.',
-        onSuccessNavigation,
-      );
-    } catch (e) {
-      debugPrint('⚠️ Explicit location selection failed: $e');
-      if (!mounted) return;
-      await _showLocationRecoveryDialog(
-        'تعذّر تحديد الموقع. اختره من الخريطة أو افتح إعدادات الموقع.',
-        onSuccessNavigation,
-      );
+      action = await DeliveryLocationUi.chooseAddress(context);
+    } finally {
+      _locationDialogOpen = false;
+    }
+    if (!mounted || action == null) return;
+    if (action == 'gps') {
+      await _requestLocationWithPermission(onSuccessNavigation);
+      return;
+    }
+    bool ok = false;
+    if (action == 'map') {
+      ok = await _handleManualLocationPick();
+    } else if (action.startsWith('saved:')) {
+      ok = await DeliveryLocationSession.chooseSaved(action.substring(6)) != null;
+    } else if (action.startsWith('name:')) {
+      ok = await DeliveryLocationSession.saveSelectedAs(action.substring(5)) != null;
+    }
+    if (mounted && ok) {
+      _syncLocationIndicator();
+      onSuccessNavigation?.call();
     }
   }
 
-  Future<void> _showLocationRecoveryDialog(
-      String message,
-      VoidCallback? onSuccessNavigation, {
-        bool gpsDisabled = false,
-      }) async {
-    if (!mounted) return;
-    final action = await showDialog<String>(
-      context: context,
-      barrierDismissible: true,
-      builder: (ctx) => AlertDialog(
-        title: const Text('📍 تعذّر تحديد الموقع تلقائياً'),
-        content: Text(message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'map'),
-            child: const Text('من الخريطة'),
-          ),
-          if (gpsDisabled)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'gps-settings'),
-              child: const Text('تفعيل GPS'),
-            ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'app-settings'),
-            child: const Text('إعدادات التطبيق'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'retry'),
-            child: const Text('إعادة المحاولة'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('لاحقاً'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    switch (action) {
-      case 'map':
-        final saved = await _handleManualLocationPick();
-        if (saved && mounted && onSuccessNavigation != null) {
-          onSuccessNavigation();
-        }
-        break;
-      case 'gps-settings':
-        await Geolocator.openLocationSettings();
-        // عند العودة إلى التطبيق، didChangeAppLifecycleState يحدث GPS بصمت.
-        break;
-      case 'app-settings':
-        await Geolocator.openAppSettings();
-        break;
-      case 'retry':
-        await _requestLocationWithPermission(onSuccessNavigation);
-        break;
-      default:
-        break;
+  Future<void> _requestLocationWithPermission(VoidCallback? onSuccessNavigation) async {
+    if (!mounted || _explicitGpsBusy) return;
+    _explicitGpsBusy = true;
+    setState(() => _isCheckingLocation = true);
+    DeliveryGpsResult? result;
+    try {
+      result = await DeliveryLocationUi.requestCurrent(context,
+        onSettings: () => _resumeExplicitGps = true,
+      );
+      if (result.fix != null) {
+        await DeliveryLocationSession.select(result.fix!);
+      }
+    } catch (_) {
+      if (mounted) _showSnackBar('تعذّر تحديد الموقع. يمكنك استخدام الخريطة.');
+    } finally {
+      _explicitGpsBusy = false;
+      if (mounted) setState(() => _isCheckingLocation = false);
     }
+    if (!mounted || result == null) return;
+    if (result.action != DeliveryGpsAction.settings) _resumeExplicitGps = false;
+    if (result.action == DeliveryGpsAction.map) {
+      if (await _handleManualLocationPick() && mounted) onSuccessNavigation?.call();
+    } else if (result.fix != null) {
+      _syncLocationIndicator();
+      onSuccessNavigation?.call();
+    }
+  }
+
+  Future<void> _resumeGpsFromSettings() async {
+    await Future.delayed(const Duration(milliseconds: 350));
+    if (!mounted) return;
+    final fix = await DeliveryLocationSession.measure(force: true);
+    if (!mounted) return;
+    if (fix != null) {
+      await DeliveryLocationSession.select(fix);
+      _syncLocationIndicator();
+      if (mounted) _showSnackBar('تم تحديث موقع التوصيل بنجاح.');
+    } else {
+      _showSnackBar('الموقع غير متاح بعد. يمكنك استخدام الخريطة ومتابعة التصفح.');
+    }
+    _startSilentBackgroundLocationUpdates();
   }
 
   void _showSnackBar(String text) {
@@ -815,33 +455,21 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
 
   Future<bool> _handleManualLocationPick() async {
     try {
+      final hint = DeliveryLocationSession.lastMapHint;
       final result = await Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (_) => MapLocationPicker(
-            mapStyleUrl: 'https://tiles.openfreemap.org/styles/liberty',
-            initialLat: _savedLocation?.lat,
-            initialLng: _savedLocation?.lng,
-          ),
-        ),
+        MaterialPageRoute(builder: (_) => MapLocationPicker(
+          mapStyleUrl: 'https://tiles.openfreemap.org/styles/liberty',
+          initialLat: _savedLocation?.lat ?? hint?.latitude,
+          initialLng: _savedLocation?.lng ?? hint?.longitude,
+        )),
       );
-      if (!mounted || result is! Map ||
-          result['lat'] == null || result['lng'] == null) return false;
-      final lat = (result['lat'] as num).toDouble();
-      final lng = (result['lng'] as num).toDouble();
-      // الموقع اليدوي بديل مؤقت؛ يعود GPS ليكون الأساسي عند نجاح التحديث التالي.
-      final saved = await LocationService.saveLocation(
-        lat, lng, source: 'manual_map',
-      );
-      if (!saved || !mounted) return false;
-      final current = await LocationService.getSavedLocation();
-      if (current == null) return false;
-      setState(() => _savedLocation = current);
-      // يبقى GPS التلقائي مفعلاً دون تعليق التنقل.
-      _startSilentBackgroundLocationUpdates();
-      return true;
-    } catch (e) {
-      debugPrint('⚠️ Manual location picker failed: $e');
+      if (!mounted || result is! Map || result['lat'] == null ||
+          result['lng'] == null) return false;
+      _syncLocationIndicator();
+      return DeliveryLocationSession.selected != null;
+    } catch (_) {
+      if (mounted) _showSnackBar('تعذر فتح الخريطة. حاول مرة أخرى.');
       return false;
     }
   }
@@ -1147,8 +775,8 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
           const SizedBox(width: 6),
           Expanded(child: Text(
             _savedLocation!.isExpired
-                ? 'الموقع محفوظ ويحتاج تحديث'
-                : 'تم تحديد الموقع ✓ $sourceText',
+                ? 'سيتم التحقق من الموقع عند الطلب'
+                : 'تم تحديد موقع التوصيل ✓ $sourceText',
             style: TextStyle(fontSize: 13, color: Colors.green[700],
                 fontWeight: FontWeight.w500),
           )),
