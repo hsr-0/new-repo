@@ -22,6 +22,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:facebook_app_events/facebook_app_events.dart';
 
 import '../../beytei_re/re.dart';
+import '../../beytei_growth/growth_panel.dart';
 import '../../services/verified_delivery_location.dart';
 import '../../chat/chatsupport.dart';
 import '../../doctore/medical_home_screen.dart';
@@ -869,6 +870,7 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               if (locationIndicator != null) locationIndicator,
+              const BeyteiGrowthTile(),
               if (showBanners && banners.isNotEmpty) ...[
                 const Padding(
                   padding: EdgeInsets.fromLTRB(15, 10, 15, 10),
