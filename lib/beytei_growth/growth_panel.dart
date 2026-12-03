@@ -4,9 +4,14 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'growth_tracking.dart';
 
-/// A single inline choice in the existing home tile, never a startup dialog.
+/// Compact optional offer card. No startup dialog, network call in build,
+/// or gate on navigation, menus, cart, or checkout.
 class BeyteiGrowthTile extends StatelessWidget {
   const BeyteiGrowthTile({super.key});
+
+  static const _blue = Color(0xFF0369A1);
+  static const _disclosure =
+      'نستخدم معرّفات التطبيق ونشاط الفتح والتصفح والسلة والطلبات على سيرفر بيتي لقياس الاستخدام وتخصيص العروض والإشعارات.';
 
   Future<void> _choose(BuildContext context, bool analytics, bool marketing) async {
     final ok=await BeyteiGrowth.instance.setConsent(analytics:analytics,marketing:marketing);
@@ -17,59 +22,167 @@ class BeyteiGrowthTile extends StatelessWidget {
     }
   }
 
+  Future<void> _showPrivacy(BuildContext context) async {
+    final choice=await showModalBottomSheet<int>(
+      context:context,
+      isScrollControlled:true,
+      useSafeArea:true,
+      builder:(sheetContext)=>Directionality(
+        textDirection:TextDirection.rtl,
+        child:SafeArea(
+          top:false,
+          child:SingleChildScrollView(
+            padding:const EdgeInsets.fromLTRB(20,20,20,12),
+            child:Column(
+              mainAxisSize:MainAxisSize.min,
+              crossAxisAlignment:CrossAxisAlignment.stretch,
+              children:[
+                Row(children:[
+                  const Expanded(child:Text('تفاصيل البيانات والخصوصية',
+                    style:TextStyle(fontSize:19,fontWeight:FontWeight.bold))),
+                  IconButton(
+                    tooltip:'إغلاق',
+                    onPressed:()=>Navigator.of(sheetContext).pop(),
+                    icon:const Icon(Icons.close),
+                  ),
+                ]),
+                const SizedBox(height:8),
+                const Text(_disclosure),
+                const SizedBox(height:10),
+                const Text('تتضمن التحليلات معرف الحساب والتثبيت، المنطقة المختارة، المطاعم والمنتجات التي تتصفحها، تغييرات السلة وربط الطلبات المؤكدة. على Android نستخدم معرّفاً خاصاً بنطاق التطبيق للتحقق من إساءة استخدام الدعوات.'),
+                const SizedBox(height:10),
+                const Text('عند تفعيل العروض، نستخدم توكن الإشعارات لإرسال العروض والتذكيرات حسب نشاطك، بشرط توفر إذن الإشعارات. لا نطلب إذن موقع جديد أو تسجيل دخول برقم الهاتف لهذه الميزة.'),
+                const SizedBox(height:10),
+                const Text('الاختيار اختياري بالكامل. تستطيع التصفح والطلب في كل الحالات، وتغيير تفضيلاتك لاحقاً من دعوة صديق والمكافآت.'),
+                const SizedBox(height:16),
+                FilledButton(
+                  style:FilledButton.styleFrom(backgroundColor:_blue,foregroundColor:Colors.white),
+                  onPressed:()=>Navigator.of(sheetContext).pop(1),
+                  child:const Text('تفعيل العروض والتحليلات'),
+                ),
+                OutlinedButton(
+                  onPressed:()=>Navigator.of(sheetContext).pop(2),
+                  child:const Text('التحليلات فقط'),
+                ),
+                TextButton(
+                  onPressed:()=>Navigator.of(sheetContext).pop(0),
+                  child:const Text('ليس الآن'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if(!context.mounted||choice==null)return;
+    if(choice==1)await _choose(context,true,true);
+    if(choice==2)await _choose(context,true,false);
+    if(choice==0)await _choose(context,false,false);
+  }
+
   @override Widget build(BuildContext context){
     if(!BeyteiGrowth.enabled)return const SizedBox.shrink();
     final g=BeyteiGrowth.instance;
+    final dark=Theme.of(context).brightness==Brightness.dark;
+    final surface=dark?const Color(0xFF102B3D):const Color(0xFFEAF7FF);
+    final border=dark?const Color(0xFF27516B):const Color(0xFFBCE4FA);
+    final accent=dark?const Color(0xFF7DD3FC):const Color(0xFF075985);
+    final ink=dark?const Color(0xFFE0F2FE):const Color(0xFF173B50);
+    final shape=RoundedRectangleBorder(
+      borderRadius:BorderRadius.circular(16),
+      side:BorderSide(color:border),
+    );
     return ValueListenableBuilder<int>(
       valueListenable:g.changes,
       builder:(context,_,child){
         if(!g.customerReady)return const SizedBox.shrink();
         if(!g.preferenceChosen){
-          // All navigation, menus and ordering remain available without a choice.
-          // This is inline disclosure + explicit action, not a modal or a gate.
           return Card(
+            elevation:0,
+            color:surface,
+            surfaceTintColor:Colors.transparent,
+            shape:shape,
             margin:const EdgeInsets.fromLTRB(16,4,16,8),
-            child:Padding(
-              padding:const EdgeInsets.all(12),
-              child:Column(
-                crossAxisAlignment:CrossAxisAlignment.start,
-                children:[
-                  const Text('خلّينا نحسّن تجربتك ويا منصة بيتي',style:TextStyle(fontWeight:FontWeight.bold)),
-                  const SizedBox(height:4),
-                  const Text('اختيار اختياري: نرسل معرّفات التطبيق ونشاط الفتح والمطاعم والمنتجات والسلة والطلبات إلى سيرفر بيتي لقياس الاستخدام والحملات. نستخدم معرّف Android للتحقق من الدعوات. ويمكن إرسال العروض إذا اخترتها وكان إذن الإشعارات متاحاً. ما نحتاج إذن موقع جديد أو رقم هاتف للتسجيل.'),
-                  const SizedBox(height:6),
-                  Wrap(
-                    spacing:8,
-                    runSpacing:4,
-                    children:[
-                      FilledButton(
-                        onPressed:g.savingPreference?null:()=>unawaited(_choose(context,true,true)),
-                        child:const Text('التحليلات والعروض'),
+            child:Directionality(
+              textDirection:TextDirection.rtl,
+              child:Padding(
+                padding:const EdgeInsets.fromLTRB(12,12,12,4),
+                child:Column(
+                  crossAxisAlignment:CrossAxisAlignment.stretch,
+                  children:[
+                    Row(
+                      crossAxisAlignment:CrossAxisAlignment.start,
+                      children:[
+                        Container(
+                          width:42,height:42,
+                          decoration:BoxDecoration(
+                            color:dark?const Color(0xFF16425C):const Color(0xFFD7F0FF),
+                            borderRadius:BorderRadius.circular(12),
+                          ),
+                          child:Icon(Icons.card_giftcard_rounded,color:accent,size:24),
+                        ),
+                        const SizedBox(width:10),
+                        Expanded(child:Column(
+                          crossAxisAlignment:CrossAxisAlignment.start,
+                          children:[
+                            Text('عروض ومكافآت منصة بيتي',
+                              style:TextStyle(color:accent,fontSize:15,fontWeight:FontWeight.w700)),
+                            const SizedBox(height:3),
+                            Text('فعّل تخصيص العروض حسب نشاطك داخل التطبيق.',
+                              style:TextStyle(color:ink,fontSize:13)),
+                          ],
+                        )),
+                      ],
+                    ),
+                    const SizedBox(height:8),
+                    Text(_disclosure,style:TextStyle(color:ink,fontSize:12,height:1.4)),
+                    const SizedBox(height:8),
+                    FilledButton(
+                      style:FilledButton.styleFrom(
+                        backgroundColor:_blue,foregroundColor:Colors.white,
+                        shape:RoundedRectangleBorder(borderRadius:BorderRadius.circular(10)),
+                        minimumSize:const Size(0,44),
                       ),
-                      OutlinedButton(
-                        onPressed:g.savingPreference?null:()=>unawaited(_choose(context,true,false)),
-                        child:const Text('التحليلات فقط'),
-                      ),
-                      TextButton(
-                        onPressed:g.savingPreference?null:()=>unawaited(_choose(context,false,false)),
-                        child:const Text('لا شكراً'),
-                      ),
-                    ],
-                  ),
-                  const Text('الطلب متاح بكل الحالات. غيّر اختيارك لاحقاً من دعوة صديق والمكافآت.',style:TextStyle(fontSize:12)),
-                ],
+                      onPressed:g.savingPreference?null:()=>unawaited(_choose(context,true,true)),
+                      child:const Text('تفعيل العروض والتحليلات'),
+                    ),
+                    Wrap(
+                      alignment:WrapAlignment.spaceBetween,
+                      crossAxisAlignment:WrapCrossAlignment.center,
+                      children:[
+                        TextButton(
+                          style:TextButton.styleFrom(foregroundColor:accent),
+                          onPressed:g.savingPreference?null:()=>unawaited(_showPrivacy(context)),
+                          child:const Text('تفاصيل البيانات والخصوصية',style:TextStyle(fontSize:12)),
+                        ),
+                        TextButton(
+                          style:TextButton.styleFrom(foregroundColor:ink),
+                          onPressed:g.savingPreference?null:()=>unawaited(_choose(context,false,false)),
+                          child:const Text('ليس الآن',style:TextStyle(fontSize:12)),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           );
         }
         return Card(
+          elevation:0,
+          color:surface,
+          surfaceTintColor:Colors.transparent,
+          shape:shape,
           margin:const EdgeInsets.fromLTRB(16,4,16,8),
-          child:ListTile(
-            leading:Icon(Icons.card_giftcard,color:Theme.of(context).primaryColor),
-            title:const Text('دعوة صديق والمكافآت'),
-            subtitle:const Text('شارك رابطك وتحكم بتفضيلات التسويق'),
-            trailing:const Icon(Icons.chevron_left),
-            onTap:()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>const BeyteiGrowthScreen())),
+          child:Directionality(
+            textDirection:TextDirection.rtl,
+            child:ListTile(
+              leading:Icon(Icons.card_giftcard_rounded,color:accent),
+              title:Text('دعوة صديق والمكافآت',style:TextStyle(color:accent,fontWeight:FontWeight.w700)),
+              subtitle:Text('شارك رابطك وتحكم بتفضيلات التسويق',style:TextStyle(color:ink,fontSize:12)),
+              trailing:Icon(Icons.chevron_left,color:accent),
+              onTap:()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>const BeyteiGrowthScreen())),
+            ),
           ),
         );
       },
