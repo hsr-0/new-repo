@@ -11,7 +11,7 @@ class BeyteiGrowthTile extends StatelessWidget {
 
   static const _blue = Color(0xFF0369A1);
   static const _disclosure =
-      'نستخدم معرّفات التطبيق ونشاط الفتح والتصفح والسلة والطلبات على سيرفر بيتي لقياس الاستخدام وتخصيص العروض والإشعارات.';
+      'فعل استقبال العروض والخصومات  الفتح والتصفح والسلة والطلبات ليتم تخصيص العروض والإشعارات لك .';
 
   Future<void> _choose(BuildContext context, bool analytics, bool marketing) async {
     final ok=await BeyteiGrowth.instance.setConsent(analytics:analytics,marketing:marketing);

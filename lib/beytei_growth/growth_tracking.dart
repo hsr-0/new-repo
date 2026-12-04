@@ -17,7 +17,7 @@ import 'package:uuid/uuid.dart';
 class BeyteiGrowth with WidgetsBindingObserver {
   BeyteiGrowth._();
   static final instance = BeyteiGrowth._();
-  static const enabled = bool.fromEnvironment('BEYTEI_GROWTH_PILOT', defaultValue: false);
+  static const enabled = bool.fromEnvironment('BEYTEI_GROWTH_PILOT', defaultValue: true);
   static const _base = 'https://de.beytei.com/api/beytei/growth/v1';
   static const _uuid = Uuid();
   static const _secure = FlutterSecureStorage();
