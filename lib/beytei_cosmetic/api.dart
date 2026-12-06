@@ -68,16 +68,18 @@ class CosmeticApi {
 }
 class CosmeticCart extends ChangeNotifier {
   static final instance=CosmeticCart._(); CosmeticCart._();
-  final Map<int,Json> items={}; Json? pending; bool loaded=false;
+  final Map<int,Json> items={}; Json? pending; bool loaded=false; String note='';
   Future<void>? _loading; Future<void> _writes=Future.value(),_syncWrites=Future.value();
   int get count=>items.values.fold(0,(n,x)=>n+integer(x['qty']));
   int get subtotal=>items.values.fold(0,(n,x)=>n+integer(x['qty'])*integer(x['price']));
   List<Json> get payload=>items.values.map((x)=>{'id':integer(x['id']),'qty':integer(x['qty'])}).toList();
   Future<void> load()async{if(loaded)return;if(_loading!=null)return _loading!;_loading=_load();try{await _loading;}finally{_loading=null;}}
-  Future<void> _load()async{final p=await SharedPreferences.getInstance();try{for(final x in rows(jsonDecode(p.getString('bc1_cart')??'[]'))){items[integer(x['id'])]=x;}}catch(_){}final raw=await CosmeticApi.storage.read(key:'bc1_pending');if(raw!=null)pending=asJson(jsonDecode(raw));loaded=true;notifyListeners();}
+  Future<void> _load()async{final p=await SharedPreferences.getInstance();try{for(final x in rows(jsonDecode(p.getString('bc1_cart')??'[]'))){items[integer(x['id'])]=x;}}catch(_){}note=p.getString('bc1_note')??'';final raw=await CosmeticApi.storage.read(key:'bc1_pending');if(raw!=null){try{pending=asJson(jsonDecode(raw));}catch(_){pending=null;}}loaded=true;notifyListeners();}
   void change(Json item,int delta){if(pending!=null||!loaded)return;final id=integer(item['id']);final n=integer(items[id]?['qty'])+delta;if(n<=0){items.remove(id);}else{if(n>50||(!items.containsKey(id)&&items.length>=40))return;items[id]={...item,'qty':n};} _persist();notifyListeners();}
+  void setNote(String value){note=value;_writes=_writes.catchError((_){ }).then((_)async{final p=await SharedPreferences.getInstance();await p.setString('bc1_note',value);});}
+  void remove(Json item){if(pending!=null||!loaded)return;items.remove(integer(item['id']));_persist();notifyListeners();}
   void _persist(){final encoded=jsonEncode(items.values.toList()),n=count;_writes=_writes.catchError((_){ }).then((_)async{final p=await SharedPreferences.getInstance();await p.setString('bc1_cart',encoded);});_syncWrites=_syncWrites.catchError((_){ }).then((_)async{await CosmeticApi.guest.post('/session',{'cart_count':n});}).catchError((_){ });}
   Future<void> stage(Json body)async{if(pending!=null)return;final p={...body,'request_id':const Uuid().v4()};await CosmeticApi.storage.write(key:'bc1_pending',value:jsonEncode(p));pending=p;notifyListeners();}
   Future<void> clearPending()async{await CosmeticApi.storage.delete(key:'bc1_pending');pending=null;notifyListeners();}
-  Future<void> complete()async{items.clear();await _writes.catchError((_){ });final p=await SharedPreferences.getInstance();await p.setString('bc1_cart','[]');await clearPending();_syncWrites=_syncWrites.catchError((_){ }).then((_)async{await CosmeticApi.guest.post('/session',{'cart_count':0});}).catchError((_){ });notifyListeners();}
+  Future<void> complete()async{items.clear();await _writes.catchError((_){ });final p=await SharedPreferences.getInstance();await p.setString('bc1_cart','[]');note='';await p.remove('bc1_note');await clearPending();_syncWrites=_syncWrites.catchError((_){ }).then((_)async{await CosmeticApi.guest.post('/session',{'cart_count':0});}).catchError((_){ });notifyListeners();}
 }
