@@ -1,10 +1,11 @@
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/flutter_flow/flutter_flow_widgets.dart';
-import '/pages/bottom_flow/cart_component/cart_component_widget.dart';
+import '/beytei_cosmetic/legacy_bridge.dart';
+import '/beytei_cosmetic/api.dart';
+import '/beytei_cosmetic/cosmetic_page.dart';
 import '/pages/bottom_flow/category_component/category_component_widget.dart';
 import '/pages/bottom_flow/home_component/home_component_widget.dart';
-import '/pages/bottom_flow/profile_component/profile_component_widget.dart';
 import '/pages/components/response_component/response_component_widget.dart';
 import 'dart:async';
 import 'dart:ui';
@@ -158,27 +159,17 @@ class _HomeMainPageWidgetState extends State<HomeMainPageWidget>
                                     }),
                                   );
                                 } else if (FFAppState().pageIndex == 2) {
-                                  return wrapWithModel(
-                                    model: _model.cartComponentModel,
-                                    updateCallback: () => safeSetState(() {}),
-                                    child: Builder(builder: (_) {
-                                      return DebugFlutterFlowModelContext(
-                                        rootModel: _model.rootModel,
-                                        child: CartComponentWidget(),
-                                      );
-                                    }),
-                                  );
+                                  return LegacyCosmeticCartPane(onOrdered: () {
+                                    FFAppState().update(() => FFAppState().pageIndex = 3);
+                                  });
                                 } else {
-                                  return wrapWithModel(
-                                    model: _model.profileComponentModel,
-                                    updateCallback: () => safeSetState(() {}),
-                                    child: Builder(builder: (_) {
-                                      return DebugFlutterFlowModelContext(
-                                        rootModel: _model.rootModel,
-                                        child: ProfileComponentWidget(),
-                                      );
-                                    }),
-                                  );
+                                  return Column(children: [
+                                    Padding(padding: const EdgeInsets.all(12),child: Row(children: [
+                                      const Expanded(child: Text('طلباتي',style: TextStyle(fontSize: 20,fontWeight: FontWeight.bold))),
+                                      TextButton.icon(onPressed: () => context.pushNamed('WishlistPage'),icon: const Icon(Icons.favorite_border),label: const Text('المفضلة')),
+                                    ])),
+                                    Expanded(child: CosmeticOrders(api: CosmeticApi.guest,manager: false)),
+                                  ]);
                                 }
                               },
                             );
@@ -441,8 +432,7 @@ class _HomeMainPageWidgetState extends State<HomeMainPageWidget>
                                           }
                                         },
                                       ),
-                                      if ((FFAppState().cartCount != '0') &&
-                                          FFAppState().isLogin)
+                                      if (CosmeticCart.instance.count > 0)
                                         Container(
                                           decoration: BoxDecoration(
                                             color: FlutterFlowTheme.of(context)
@@ -528,7 +518,7 @@ class _HomeMainPageWidgetState extends State<HomeMainPageWidget>
                                           alignment:
                                               AlignmentDirectional(0.0, 0.0),
                                           child: Icon(
-                                            Icons.person_sharp,
+                                            Icons.receipt_long,
                                             color: FlutterFlowTheme.of(context)
                                                 .primary,
                                             size: 20.0,
@@ -544,7 +534,7 @@ class _HomeMainPageWidgetState extends State<HomeMainPageWidget>
                                           alignment:
                                               AlignmentDirectional(0.0, 0.0),
                                           child: Icon(
-                                            Icons.person_outline_sharp,
+                                            Icons.receipt_long_outlined,
                                             color: FlutterFlowTheme.of(context)
                                                 .black40,
                                             size: 20.0,
@@ -554,9 +544,7 @@ class _HomeMainPageWidgetState extends State<HomeMainPageWidget>
                                     },
                                   ),
                                   Text(
-                                    FFLocalizations.of(context).getText(
-                                      'p1rixi5p' /* Profile */,
-                                    ),
+                                    'طلباتي',
                                     textAlign: TextAlign.center,
                                     maxLines: 1,
                                     style: FlutterFlowTheme.of(context)
