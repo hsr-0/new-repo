@@ -1510,9 +1510,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                                                               null),
                                                                       isLikeTap:
                                                                           () async {
-                                                                        if (FFAppState()
-                                                                            .isLogin) {
-                                                                          await action_blocks
+                                                                        await action_blocks
                                                                               .addorRemoveFavourite(
                                                                             context,
                                                                             id: getJsonField(
@@ -1522,37 +1520,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                                                           );
                                                                           safeSetState(
                                                                               () {});
-                                                                        } else {
-                                                                          ScaffoldMessenger.of(context)
-                                                                              .hideCurrentSnackBar();
-                                                                          ScaffoldMessenger.of(context)
-                                                                              .showSnackBar(
-                                                                            SnackBar(
-                                                                              content: Text(
-                                                                                FFLocalizations.of(context).getVariableText(
-                                                                                  enText: 'Please log in first',
-                                                                                  arText: 'الرجاء تسجيل الدخول أولاً',
-                                                                                ),
-                                                                                style: TextStyle(
-                                                                                  fontFamily: 'SF Pro Display',
-                                                                                  color: FlutterFlowTheme.of(context).primaryText,
-                                                                                ),
-                                                                              ),
-                                                                              duration: Duration(milliseconds: 2000),
-                                                                              backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                              action: SnackBarAction(
-                                                                                label: FFLocalizations.of(context).getVariableText(
-                                                                                  enText: 'Login',
-                                                                                  arText: 'تسجيل الدخول',
-                                                                                ),
-                                                                                textColor: FlutterFlowTheme.of(context).primary,
-                                                                                onPressed: () async {
-                                                                                  context.pushNamed(SignInPageWidget.routeName);
-                                                                                },
-                                                                              ),
-                                                                            ),
-                                                                          );
-                                                                        }
+                                                                        
                                                                       },
                                                                       isMainTap:
                                                                           () async {
@@ -2003,9 +1971,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                                                           true,
                                                                       isLikeTap:
                                                                           () async {
-                                                                        if (FFAppState()
-                                                                            .isLogin) {
-                                                                          await action_blocks
+                                                                        await action_blocks
                                                                               .addorRemoveFavourite(
                                                                             context,
                                                                             id: getJsonField(
@@ -2015,37 +1981,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                                                           );
                                                                           safeSetState(
                                                                               () {});
-                                                                        } else {
-                                                                          ScaffoldMessenger.of(context)
-                                                                              .hideCurrentSnackBar();
-                                                                          ScaffoldMessenger.of(context)
-                                                                              .showSnackBar(
-                                                                            SnackBar(
-                                                                              content: Text(
-                                                                                FFLocalizations.of(context).getVariableText(
-                                                                                  enText: 'Please log in first',
-                                                                                  arText: 'الرجاء تسجيل الدخول أولاً',
-                                                                                ),
-                                                                                style: TextStyle(
-                                                                                  fontFamily: 'SF Pro Display',
-                                                                                  color: FlutterFlowTheme.of(context).primaryText,
-                                                                                ),
-                                                                              ),
-                                                                              duration: Duration(milliseconds: 2000),
-                                                                              backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                              action: SnackBarAction(
-                                                                                label: FFLocalizations.of(context).getVariableText(
-                                                                                  enText: 'Login',
-                                                                                  arText: 'تسجيل الدخول',
-                                                                                ),
-                                                                                textColor: FlutterFlowTheme.of(context).primary,
-                                                                                onPressed: () async {
-                                                                                  context.pushNamed(SignInPageWidget.routeName);
-                                                                                },
-                                                                              ),
-                                                                            ),
-                                                                          );
-                                                                        }
+                                                                        
                                                                       },
                                                                       isMainTap:
                                                                           () async {
@@ -2969,8 +2905,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                                                                               ) !=
                                                                                               null),
                                                                                       isLikeTap: () async {
-                                                                                        if (FFAppState().isLogin) {
-                                                                                          await action_blocks.addorRemoveFavourite(
+                                                                                        await action_blocks.addorRemoveFavourite(
                                                                                             context,
                                                                                             id: getJsonField(
                                                                                               categoryOpenListItem,
@@ -2978,35 +2913,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                                                                             ).toString(),
                                                                                           );
                                                                                           safeSetState(() {});
-                                                                                        } else {
-                                                                                          ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                                                                                          ScaffoldMessenger.of(context).showSnackBar(
-                                                                                            SnackBar(
-                                                                                              content: Text(
-                                                                                                FFLocalizations.of(context).getVariableText(
-                                                                                                  enText: 'Please log in first',
-                                                                                                  arText: 'الرجاء تسجيل الدخول أولاً',
-                                                                                                ),
-                                                                                                style: TextStyle(
-                                                                                                  fontFamily: 'SF Pro Display',
-                                                                                                  color: FlutterFlowTheme.of(context).primaryText,
-                                                                                                ),
-                                                                                              ),
-                                                                                              duration: Duration(milliseconds: 2000),
-                                                                                              backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                                              action: SnackBarAction(
-                                                                                                label: FFLocalizations.of(context).getVariableText(
-                                                                                                  enText: 'Login',
-                                                                                                  arText: 'تسجيل الدخول',
-                                                                                                ),
-                                                                                                textColor: FlutterFlowTheme.of(context).primary,
-                                                                                                onPressed: () async {
-                                                                                                  context.pushNamed(SignInPageWidget.routeName);
-                                                                                                },
-                                                                                              ),
-                                                                                            ),
-                                                                                          );
-                                                                                        }
+                                                                                        
                                                                                       },
                                                                                       isMainTap: () async {
                                                                                         context.pushNamed(
@@ -3394,9 +3301,7 @@ products 🔥 */
                                                                             true,
                                                                         isLikeTap:
                                                                             () async {
-                                                                          if (FFAppState()
-                                                                              .isLogin) {
-                                                                            await action_blocks.addorRemoveFavourite(
+                                                                          await action_blocks.addorRemoveFavourite(
                                                                               context,
                                                                               id: getJsonField(
                                                                                 bigSavingsListItem,
@@ -3404,35 +3309,7 @@ products 🔥 */
                                                                               ).toString(),
                                                                             );
                                                                             safeSetState(() {});
-                                                                          } else {
-                                                                            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                                                                            ScaffoldMessenger.of(context).showSnackBar(
-                                                                              SnackBar(
-                                                                                content: Text(
-                                                                                  FFLocalizations.of(context).getVariableText(
-                                                                                    enText: 'Please log in first',
-                                                                                    arText: 'الرجاء تسجيل الدخول أولاً',
-                                                                                  ),
-                                                                                  style: TextStyle(
-                                                                                    fontFamily: 'SF Pro Display',
-                                                                                    color: FlutterFlowTheme.of(context).primaryText,
-                                                                                  ),
-                                                                                ),
-                                                                                duration: Duration(milliseconds: 2000),
-                                                                                backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                                action: SnackBarAction(
-                                                                                  label: FFLocalizations.of(context).getVariableText(
-                                                                                    enText: 'Login',
-                                                                                    arText: 'تسجيل الدخول',
-                                                                                  ),
-                                                                                  textColor: FlutterFlowTheme.of(context).primary,
-                                                                                  onPressed: () async {
-                                                                                    context.pushNamed(SignInPageWidget.routeName);
-                                                                                  },
-                                                                                ),
-                                                                              ),
-                                                                            );
-                                                                          }
+                                                                          
                                                                         },
                                                                         isMainTap:
                                                                             () async {
@@ -4228,9 +4105,7 @@ products 🔥 */
                                                                               null),
                                                                       isLikeTap:
                                                                           () async {
-                                                                        if (FFAppState()
-                                                                            .isLogin) {
-                                                                          await action_blocks
+                                                                        await action_blocks
                                                                               .addorRemoveFavourite(
                                                                             context,
                                                                             id: getJsonField(
@@ -4240,37 +4115,7 @@ products 🔥 */
                                                                           );
                                                                           safeSetState(
                                                                               () {});
-                                                                        } else {
-                                                                          ScaffoldMessenger.of(context)
-                                                                              .hideCurrentSnackBar();
-                                                                          ScaffoldMessenger.of(context)
-                                                                              .showSnackBar(
-                                                                            SnackBar(
-                                                                              content: Text(
-                                                                                FFLocalizations.of(context).getVariableText(
-                                                                                  enText: 'Please log in first',
-                                                                                  arText: 'الرجاء تسجيل الدخول أولاً',
-                                                                                ),
-                                                                                style: TextStyle(
-                                                                                  fontFamily: 'SF Pro Display',
-                                                                                  color: FlutterFlowTheme.of(context).primaryText,
-                                                                                ),
-                                                                              ),
-                                                                              duration: Duration(milliseconds: 2000),
-                                                                              backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                              action: SnackBarAction(
-                                                                                label: FFLocalizations.of(context).getVariableText(
-                                                                                  enText: 'Login',
-                                                                                  arText: 'تسجيل الدخول',
-                                                                                ),
-                                                                                textColor: FlutterFlowTheme.of(context).primary,
-                                                                                onPressed: () async {
-                                                                                  context.pushNamed(SignInPageWidget.routeName);
-                                                                                },
-                                                                              ),
-                                                                            ),
-                                                                          );
-                                                                        }
+                                                                        
                                                                       },
                                                                       isMainTap:
                                                                           () async {
