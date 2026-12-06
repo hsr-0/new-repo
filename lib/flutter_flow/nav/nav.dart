@@ -1,4 +1,4 @@
-import '../../beytei_cosmetic/cosmetic_page.dart';
+import '../../beytei_cosmetic/legacy_bridge.dart';
 import 'dart:async';
 
 import 'package:cosmetic_store/flutter_flow/nav/page_transition.dart';
@@ -139,11 +139,11 @@ GoRouter createRouter(AppStateNotifier appStateNotifier) => GoRouter(
       builder: (context, _) => const SplashHomePageWidget(),
     ),
 
-    // Beytei Cosmetic V1 (isolated; legacy splash remains available)
+    // Compatibility alias: the old entry always opens the original splash.
     FFRoute(
       name: 'CosmeticV1',
       path: '/cosmetic-v1',
-      builder: (context, _) => const CosmeticHome(),
+      builder: (context, _) => const SplashPageWidget(),
     ),
 
     // ✅ splash القديمة الخاصة بالكوزمتك
@@ -194,7 +194,7 @@ isInner: params.getParam('isInner', ParamType.bool),
 FFRoute(
 name: HomeMainPageWidget.routeName,
 path: HomeMainPageWidget.routePath,
-builder: (context, params) => HomeMainPageWidget(),
+builder: (context, params) => const CosmeticLegacyServices(child: HomeMainPageWidget()),
 ),
 
 
@@ -358,7 +358,7 @@ builder: (context, params) => MyAddressPageWidget(),
         FFRoute(
           name: MyOrdersPageWidget.routeName,
           path: MyOrdersPageWidget.routePath,
-          builder: (context, params) => MyOrdersPageWidget(),
+          builder: (context, params) => const LegacyCosmeticOrdersScreen(),
         ),
         FFRoute(
           name: OrderDetailsPageWidget.routeName,
@@ -391,12 +391,12 @@ builder: (context, params) => MyAddressPageWidget(),
         FFRoute(
           name: CartPageWidget.routeName,
           path: CartPageWidget.routePath,
-          builder: (context, params) => CartPageWidget(),
+          builder: (context, params) => const LegacyCosmeticCartScreen(),
         ),
         FFRoute(
           name: CheckoutPageWidget.routeName,
           path: CheckoutPageWidget.routePath,
-          builder: (context, params) => CheckoutPageWidget(),
+          builder: (context, params) => const LegacyCosmeticCartScreen(),
         ),
         FFRoute(
           name: CouponPageWidget.routeName,
@@ -678,7 +678,8 @@ class FFRoute {
                   builder: (context, _) => builder(context, ffParams),
                 )
               : builder(context, ffParams);
-          final child = page;
+          final cosmeticRouteNames = <String>{'CosmeticV1','CosmeticSplashPage',HomeMainPageWidget.routeName,CategoryOpenPageWidget.routeName,ProductDetailPageWidget.routeName,ProductDetailPageCopyWidget.routeName,SearchPageWidget.routeName,CartPageWidget.routeName,CheckoutPageWidget.routeName,MyOrdersPageWidget.routeName,TrendingProductsPageWidget.routeName,SaleProductsPageWidget.routeName,PopularProductsPageWidget.routeName,LatestProductsPageWidget.routeName,RelatedProductsPageWidget.routeName,UpSellProductsPageWidget.routeName,MoreProductPageWidget.routeName,WishlistPageWidget.routeName,BlogPageWidget.routeName,BlogDetailPageWidget.routeName,ReviewPageWidget.routeName};
+          final child = cosmeticRouteNames.contains(name) ? cosmeticArabic(context, page) : page;
 
           final transitionInfo = state.transitionInfo;
           return transitionInfo.hasTransition
