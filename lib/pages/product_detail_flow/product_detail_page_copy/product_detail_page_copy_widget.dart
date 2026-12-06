@@ -222,8 +222,7 @@ class _ProductDetailPageCopyWidgetState
                                           hoverColor: Colors.transparent,
                                           highlightColor: Colors.transparent,
                                           onTap: () async {
-                                            if (FFAppState().isLogin == true) {
-                                              await action_blocks
+                                            await action_blocks
                                                   .addorRemoveFavourite(
                                                 context,
                                                 id: getJsonField(
@@ -232,44 +231,7 @@ class _ProductDetailPageCopyWidgetState
                                                 ).toString(),
                                               );
                                               safeSetState(() {});
-                                            } else {
-                                              ScaffoldMessenger.of(context)
-                                                  .hideCurrentSnackBar();
-                                              ScaffoldMessenger.of(context)
-                                                  .showSnackBar(
-                                                SnackBar(
-                                                  content: Text(
-                                                    'Please log in first',
-                                                    style: TextStyle(
-                                                      fontFamily:
-                                                          'SF Pro Display',
-                                                      color:
-                                                          FlutterFlowTheme.of(
-                                                                  context)
-                                                              .primaryText,
-                                                    ),
-                                                  ),
-                                                  duration: Duration(
-                                                      milliseconds: 2000),
-                                                  backgroundColor:
-                                                      FlutterFlowTheme.of(
-                                                              context)
-                                                          .secondary,
-                                                  action: SnackBarAction(
-                                                    label: 'Login',
-                                                    textColor:
-                                                        FlutterFlowTheme.of(
-                                                                context)
-                                                            .primary,
-                                                    onPressed: () async {
-                                                      context.pushNamed(
-                                                          SignInPageWidget
-                                                              .routeName);
-                                                    },
-                                                  ),
-                                                ),
-                                              );
-                                            }
+                                            
                                           },
                                           child: Container(
                                             decoration: BoxDecoration(
@@ -2346,8 +2308,7 @@ class _ProductDetailPageCopyWidgetState
                                                                                       ) !=
                                                                                       null),
                                                                               isLikeTap: () async {
-                                                                                if (FFAppState().isLogin) {
-                                                                                  await action_blocks.addorRemoveFavourite(
+                                                                                await action_blocks.addorRemoveFavourite(
                                                                                     context,
                                                                                     id: getJsonField(
                                                                                       PlantShopGroup.productDetailCall.productDetail(
@@ -2357,37 +2318,7 @@ class _ProductDetailPageCopyWidgetState
                                                                                     ).toString(),
                                                                                   );
                                                                                   safeSetState(() {});
-                                                                                } else {
-                                                                                  ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                                                                                  ScaffoldMessenger.of(context).showSnackBar(
-                                                                                    SnackBar(
-                                                                                      content: Text(
-                                                                                        'Please log in first',
-                                                                                        style: TextStyle(
-                                                                                          fontFamily: 'SF Pro Display',
-                                                                                          color: FlutterFlowTheme.of(context).primaryText,
-                                                                                        ),
-                                                                                      ),
-                                                                                      duration: Duration(milliseconds: 2000),
-                                                                                      backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                                      action: SnackBarAction(
-                                                                                        label: 'Login',
-                                                                                        textColor: FlutterFlowTheme.of(context).primary,
-                                                                                        onPressed: () async {
-                                                                                          context.pushNamed(
-                                                                                            SignInPageWidget.routeName,
-                                                                                            queryParameters: {
-                                                                                              'isInner': serializeParam(
-                                                                                                true,
-                                                                                                ParamType.bool,
-                                                                                              ),
-                                                                                            }.withoutNulls,
-                                                                                          );
-                                                                                        },
-                                                                                      ),
-                                                                                    ),
-                                                                                  );
-                                                                                }
+                                                                                
                                                                               },
                                                                               isMainTap: () async {
                                                                                 context.pushNamed(
@@ -2797,8 +2728,7 @@ class _ProductDetailPageCopyWidgetState
                                                                                       ) !=
                                                                                       null),
                                                                               isLikeTap: () async {
-                                                                                if (FFAppState().isLogin) {
-                                                                                  await action_blocks.addorRemoveFavourite(
+                                                                                await action_blocks.addorRemoveFavourite(
                                                                                     context,
                                                                                     id: getJsonField(
                                                                                       PlantShopGroup.productDetailCall.productDetail(
@@ -2808,37 +2738,7 @@ class _ProductDetailPageCopyWidgetState
                                                                                     ).toString(),
                                                                                   );
                                                                                   safeSetState(() {});
-                                                                                } else {
-                                                                                  ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                                                                                  ScaffoldMessenger.of(context).showSnackBar(
-                                                                                    SnackBar(
-                                                                                      content: Text(
-                                                                                        'Please log in first',
-                                                                                        style: TextStyle(
-                                                                                          fontFamily: 'SF Pro Display',
-                                                                                          color: FlutterFlowTheme.of(context).primaryText,
-                                                                                        ),
-                                                                                      ),
-                                                                                      duration: Duration(milliseconds: 2000),
-                                                                                      backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                                      action: SnackBarAction(
-                                                                                        label: 'Login',
-                                                                                        textColor: FlutterFlowTheme.of(context).primary,
-                                                                                        onPressed: () async {
-                                                                                          context.pushNamed(
-                                                                                            SignInPageWidget.routeName,
-                                                                                            queryParameters: {
-                                                                                              'isInner': serializeParam(
-                                                                                                true,
-                                                                                                ParamType.bool,
-                                                                                              ),
-                                                                                            }.withoutNulls,
-                                                                                          );
-                                                                                        },
-                                                                                      ),
-                                                                                    ),
-                                                                                  );
-                                                                                }
+                                                                                
                                                                               },
                                                                               isMainTap: () async {
                                                                                 context.pushNamed(
