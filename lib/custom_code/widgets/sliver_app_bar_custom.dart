@@ -184,7 +184,7 @@ class _SliverAppBarCustomState extends State<SliverAppBarCustom> {
                         ),
                       ),
                     ),
-                    if ((FFAppState().cartCount != '0') && FFAppState().isLogin)
+                    if ((int.tryParse(FFAppState().cartCount) ?? 0) > 0)
                       Container(
                         decoration: BoxDecoration(
                           color: FlutterFlowTheme.of(context).primary,
