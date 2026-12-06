@@ -576,10 +576,10 @@ class _VariationBottomSheetWidgetState extends State<VariationBottomSheetWidget>
                                         ),
                                       );
                                     } else {
-                                      _model.success = await addLegacyCosmeticProduct(context,product:_model.productDetail,quantity:_model.qty,parentName:widget.parentName);
+                                      _model.success = await addLegacyCosmeticProduct(context,product:_model.productDetail,quantity:_model.qty,parentName:widget.parentName,showSummary:false);
                                       if (!mounted) return;
                                       if (_model.success!) {
-                                        Navigator.pop(context);
+                                        Navigator.pop(context,true);
                                       }
                                     }
                                   } else {
