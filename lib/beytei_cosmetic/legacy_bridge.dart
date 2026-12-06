@@ -3,7 +3,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:go_router/go_router.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:permission_handler/permission_handler.dart' show openAppSettings;
 import '/app_state.dart';
 import 'api.dart';
 import 'communication.dart';
@@ -16,7 +16,7 @@ Widget cosmeticArabic(BuildContext context, Widget child) => Localizations.overr
 );
 
 Future<bool> addLegacyCosmeticProduct(BuildContext context, {
-  required dynamic product, required int quantity, String? parentName,
+  required dynamic product, required int quantity, String? parentName, bool showSummary=true,
 }) async {
   try {
     if (product is! Map) throw CosmeticError('selection','اختر النوع واللون أولاً.',422);
@@ -48,18 +48,48 @@ Future<bool> addLegacyCosmeticProduct(BuildContext context, {
     cart.change({'id':id,'name':title.isEmpty?'منتج #$id':title,'price':price.round(),'image':image},quantity);
     if (integer(cart.items[id]?['qty']) != before + quantity) throw CosmeticError('cart','تعذرت الإضافة. حاول مجدداً.',409);
     FFAppState().update(() => FFAppState().cartCount = cart.count.toString());
-    if (context.mounted) {
-      final router = GoRouter.of(context);
-      ScaffoldMessenger.of(context)..hideCurrentSnackBar()..showSnackBar(SnackBar(
-        content: const Text('تمت إضافة المنتج إلى السلة'),
-        action: SnackBarAction(label:'عرض السلة',onPressed:()=>router.pushNamed('CartPage')),
-      ));
-    }
+    if (showSummary && context.mounted) await showLegacyCosmeticCartSummary(context);
     return true;
   } catch (e) {
     if(context.mounted) cosmeticToast(context,e);
     return false;
   }
+}
+
+/// Show a separate cart confirmation after the original product/variation sheet
+/// closes. The count and subtotal are from the same guest basket, not a copy.
+Future<void> showLegacyCosmeticCartSummary(BuildContext context)async{
+  final cart=CosmeticCart.instance;
+  if(!context.mounted||cart.count==0)return;
+  final router=GoRouter.of(context);
+  final go=await showModalBottomSheet<bool>(
+    context:context,useSafeArea:true,isScrollControlled:true,
+    shape:const RoundedRectangleBorder(borderRadius:BorderRadius.vertical(top:Radius.circular(22))),
+    builder:(ctx)=>rtl(SafeArea(top:false,child:Padding(
+      padding:const EdgeInsets.fromLTRB(16,10,16,16),
+      child:Column(mainAxisSize:MainAxisSize.min,children:[
+        Container(width:36,height:4,decoration:BoxDecoration(color:Colors.grey.shade300,borderRadius:BorderRadius.circular(4))),
+        const SizedBox(height:18),
+        const CircleAvatar(radius:25,backgroundColor:Color(0xffe9f7ee),child:Icon(Icons.check,color:Color(0xff16803d),size:28)),
+        const SizedBox(height:10),
+        const Text('تمت الإضافة إلى السلة',style:TextStyle(fontSize:19,fontWeight:FontWeight.bold)),
+        const SizedBox(height:4),
+        const Text('تابع التسوق أو أكمل طلبك الآن.'),
+        const SizedBox(height:16),
+        AnimatedBuilder(animation:cart,builder:(_,__)=>SizedBox(width:double.infinity,child:FilledButton(
+          style:FilledButton.styleFrom(backgroundColor:cosmeticBlue,foregroundColor:Colors.white,minimumSize:const Size.fromHeight(54),shape:RoundedRectangleBorder(borderRadius:BorderRadius.circular(12))),
+          onPressed:cart.count==0?null:()=>Navigator.pop(ctx,true),
+          child:Row(children:[
+            Container(padding:const EdgeInsets.symmetric(horizontal:10,vertical:5),decoration:BoxDecoration(color:Colors.white24,borderRadius:BorderRadius.circular(8)),child:Text(cart.count.toString(),style:const TextStyle(fontWeight:FontWeight.bold))),
+            const Expanded(child:Text('عرض السلة',textAlign:TextAlign.center,style:TextStyle(fontWeight:FontWeight.bold,fontSize:16))),
+            Text(money(cart.subtotal),style:const TextStyle(fontWeight:FontWeight.bold)),
+          ]),
+        ))),
+        TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('متابعة التسوق')),
+      ]),
+    ))),
+  );
+  if(go==true&&context.mounted)router.pushNamed('CartPage');
 }
 
 /// Match by attribute ID (or name for custom attributes), not array order.
@@ -108,7 +138,7 @@ class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with Wi
     cart.addListener(_cartChanged);
     WidgetsBinding.instance.addPostFrameCallback((_){if(mounted)unawaited(_sync());});
     tokens=FirebaseMessaging.instance.onTokenRefresh.listen((token){
-      if(mounted)unawaited(_sync());
+      if(mounted){unawaited(api.registerToken(token).then<void>((_){}).catchError((_) {_scheduleRegistrationRetry();}));unawaited(_sync());}
     });
     calls=Timer.periodic(const Duration(seconds:6),(_){
       if(mounted&&ModalRoute.of(context)?.isCurrent==true&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(_checkCall());
@@ -121,26 +151,28 @@ class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with Wi
     if(!mounted||syncing)return;
     syncing=true;
     try{
-      await cart.load();_cartChanged();if(!mounted)return;
-      final prefs=await SharedPreferences.getInstance();bool ask=false;
-      if(!opened&&!(prefs.getBool('bc1_notifications_prompted')??false)){
-        final status=await FirebaseMessaging.instance.getNotificationSettings();
-        ask=status.authorizationStatus==AuthorizationStatus.notDetermined;
-        await prefs.setBool('bc1_notifications_prompted',true);
+      bool ask=false;
+      try{
+        final p=await FirebaseMessaging.instance.getNotificationSettings();
+        ask=p.authorizationStatus==AuthorizationStatus.notDetermined;
+      }catch(_){}
+      // Ask the OS even if the server or secure storage is temporarily down.
+      if(ask){
+        try{await FirebaseMessaging.instance.requestPermission(alert:true,badge:true,sound:true);}catch(_){}
       }
+      try{await cart.load();_cartChanged();}catch(_){}
       if(!mounted)return;
-      final result=await api.sync(ask:ask,cartCount:cart.count,event:!opened?'section_open':null);
+      final result=await api.sync(cartCount:cart.loaded?cart.count:null,event:!opened?'section_open':null);
       opened=true;
-      if(mounted&&result['token_registered']!=true&&retries<2){
-        final permission=await FirebaseMessaging.instance.getNotificationSettings();
-        if(mounted&&(permission.authorizationStatus==AuthorizationStatus.authorized||permission.authorizationStatus==AuthorizationStatus.provisional)){
-          _scheduleRegistrationRetry();
-        }
-      }else if(result['token_registered']==true){registrationRetry?.cancel();}
+      if(mounted&&result['notification_permitted']==true&&result['token_registered']!=true){
+        _scheduleRegistrationRetry();
+      }else if(result['token_registered']==true){
+        registrationRetry?.cancel();retries=0;
+      }
     }catch(_){_scheduleRegistrationRetry();}finally{syncing=false;}
   }
   @override void didChangeAppLifecycleState(AppLifecycleState s){
-    if(s==AppLifecycleState.resumed&&mounted&&ModalRoute.of(context)?.isCurrent==true)unawaited(_sync());
+    if(s==AppLifecycleState.resumed&&mounted&&ModalRoute.of(context)?.isCurrent==true){retries=0;unawaited(_sync());}
   }
   @override void dispose(){cart.removeListener(_cartChanged);WidgetsBinding.instance.removeObserver(this);tokens?.cancel();calls?.cancel();registrationRetry?.cancel();super.dispose();}
   @override Widget build(BuildContext context)=>cosmeticArabic(context,widget.child);
@@ -167,22 +199,39 @@ class _NotificationPreferences extends StatefulWidget{
   @override State<_NotificationPreferences> createState()=>_NotificationPreferencesState();
 }
 class _NotificationPreferencesState extends State<_NotificationPreferences>{
-  bool marketing=false,busy=true;
+  bool? marketing;
+  bool busy=true,registered=false,serverError=false;
+  AuthorizationStatus? permission;
   @override void initState(){super.initState();unawaited(_load());}
-  Future<void> _load()async{try{final r=await CosmeticApi.guest.sync(cartCount:CosmeticCart.instance.count);if(mounted)setState(()=>marketing=r['marketing']==true);}catch(e){if(mounted)cosmeticToast(context,e);}finally{if(mounted)setState(()=>busy=false);}}
-  Future<void> _save({bool? consent,bool ask=false})async{
-    if(busy)return;setState(()=>busy=true);
-    try{final r=await CosmeticApi.guest.sync(marketing:consent,ask:ask,cartCount:CosmeticCart.instance.count);if(mounted)setState(()=>marketing=r['marketing']==true);}
-    catch(e){if(mounted)cosmeticToast(context,e);}finally{if(mounted)setState(()=>busy=false);}
+  Future<void> _load({bool? consent,bool ask=false})async{
+    if(mounted)setState(()=>busy=true);
+    try{
+      final f=FirebaseMessaging.instance;
+      final p=ask?await f.requestPermission(alert:true,badge:true,sound:true):await f.getNotificationSettings();
+      if(mounted)setState(()=>permission=p.authorizationStatus);
+    }catch(_){}
+    try{
+      final r=await CosmeticApi.guest.sync(marketing:consent,cartCount:CosmeticCart.instance.loaded?CosmeticCart.instance.count:null);
+      if(mounted)setState((){marketing=r['marketing']==true;registered=r['token_registered']==true;serverError=false;});
+    }catch(_){if(mounted)setState(()=>serverError=true);}
+    finally{if(mounted)setState(()=>busy=false);}
   }
-  @override Widget build(BuildContext context)=>SafeArea(child:Padding(padding:const EdgeInsets.all(16),child:Column(mainAxisSize:MainAxisSize.min,children:[
-    const Text('إشعارات الكوزمتك',style:TextStyle(fontSize:20,fontWeight:FontWeight.bold)),
-    const Text('إشعارات الطلبات والمحادثات مهمة. العروض ونصائح العناية والتذكيرات اختيارية.'),
-    if(busy)const LinearProgressIndicator(),
-    SwitchListTile(title:const Text('العروض والنصائح والتذكيرات'),value:marketing,onChanged:busy?null:(v)=>_save(consent:v,ask:v)),
-    TextButton.icon(onPressed:busy?null:()=>_save(ask:true),icon:const Icon(Icons.notifications_active_outlined),label:const Text('تفعيل إشعارات الطلب والمحادثة')),
-    const Text('إذا سبق رفض الإذن، يمكنك السماح بالإشعارات من إعدادات الهاتف.'),
-  ])));
+  @override Widget build(BuildContext context){
+    final allowed=permission==AuthorizationStatus.authorized||permission==AuthorizationStatus.provisional;
+    final denied=permission==AuthorizationStatus.denied;
+    return SafeArea(child:Padding(padding:const EdgeInsets.all(16),child:Column(mainAxisSize:MainAxisSize.min,children:[
+      const Text('إشعارات الكوزمتك',style:TextStyle(fontSize:20,fontWeight:FontWeight.bold)),
+      ListTile(leading:Icon(allowed?Icons.notifications_active_outlined:Icons.notifications_outlined,color:allowed?Colors.green:null),
+        title:Text(allowed?'إشعارات الهاتف مفعّلة':denied?'إشعارات الهاتف غير مسموحة':'إشعارات الطلب والمحادثة'),
+        subtitle:Text(allowed?(registered?'جهازك مسجل لاستقبال التنبيهات':serverError?'نعيد محاولة الاتصال بالخدمة.':'جاري تسجيل الجهاز تلقائياً'):'تعمل التنبيهات تلقائياً بعد السماح بها من الهاتف.')),
+      if(busy)const LinearProgressIndicator(),
+      if(denied)TextButton.icon(onPressed:()=>openAppSettings(),icon:const Icon(Icons.settings_outlined),label:const Text('فتح إعدادات الهاتف')),
+      if(!allowed&&!denied)TextButton.icon(onPressed:busy?null:()=>_load(ask:true),icon:const Icon(Icons.notifications_active),label:const Text('السماح بالإشعارات')),
+      if(serverError||allowed&&!registered)TextButton.icon(onPressed:busy?null:()=>_load(),icon:const Icon(Icons.refresh),label:const Text('إعادة المحاولة')),
+      const Divider(),
+      SwitchListTile(title:const Text('العروض والنصائح والتذكيرات'),subtitle:const Text('اختياري، يمكنك إيقافه في أي وقت.'),value:marketing??false,onChanged:busy||marketing==null?null:(v)=>_load(consent:v)),
+    ])));
+  }
 }
 
 class CosmeticManagerAccess extends StatefulWidget{
@@ -197,13 +246,10 @@ class _CosmeticManagerAccessState extends State<CosmeticManagerAccess>{
       if(!deliberate){
         final saved=await CosmeticApi.storage.read(key:CosmeticApi.manager.key);
         if(!mounted)return;
-        if(saved==null||!await CosmeticApi.manager.restoreManager()){
-          if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('اضغط مطولاً لمدة 3 ثوانٍ لدخول الإدارة')));
-          return;
-        }
+        if(saved==null||!await CosmeticApi.manager.restoreManager())return;
       }
       if(mounted)await Navigator.of(context).push(MaterialPageRoute(builder:(_)=>const CosmeticManagerEntry()));
-    }catch(_){if(mounted)cosmeticToast(context,'تعذر فتح الإدارة');}finally{busy=false;}
+    }catch(_){/* Ordinary taps are intentionally silent. */}finally{busy=false;}
   }
   void _down(PointerDownEvent e){
     if(pointer!=null||busy)return;pointer=e.pointer;origin=e.position;opened=false;moving=false;hold?.cancel();
@@ -214,7 +260,7 @@ class _CosmeticManagerAccessState extends State<CosmeticManagerAccess>{
   void _cancel(PointerCancelEvent e){if(pointer==e.pointer){hold?.cancel();pointer=null;}}
   @override void dispose(){hold?.cancel();super.dispose();}
   @override Widget build(BuildContext context)=>Semantics(
-    button:true,label:'إدارة الكوزمتك، اضغط لمدة ثلاث ثوانٍ لتسجيل الدخول',onTap:()=>_open(deliberate:false),
+    button:true,label:'إدارة الكوزمتك',onTap:()=>_open(deliberate:false),
     child:Listener(behavior:HitTestBehavior.opaque,onPointerDown:_down,onPointerMove:_move,onPointerUp:_up,onPointerCancel:_cancel,
       child:const SizedBox(width:48,height:48,child:Icon(Icons.admin_panel_settings_outlined))));
 }
