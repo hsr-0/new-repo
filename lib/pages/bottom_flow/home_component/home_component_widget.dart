@@ -1,3 +1,5 @@
+import '/beytei_cosmetic/legacy_bridge.dart';
+import '/beytei_cosmetic/api.dart' show CosmeticCart;
 import '/backend/api_requests/api_calls.dart';
 import '/flutter_flow/flutter_flow_animations.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
@@ -295,8 +297,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                               size: 24.0,
                                             ),
                                           ),
-                                          if ((FFAppState().cartCount != '0') &&
-                                              FFAppState().isLogin)
+                                          if (CosmeticCart.instance.count > 0)
                                             Container(
                                               decoration: BoxDecoration(
                                                 color:
@@ -338,6 +339,7 @@ class _HomeComponentWidgetState extends State<HomeComponentWidget>
                                 ].divide(SizedBox(width: 12.0)),
                               ),
                             ),
+                            const CosmeticHomeActions(),
                             Divider(
                               height: 1.0,
                               thickness: 1.0,
