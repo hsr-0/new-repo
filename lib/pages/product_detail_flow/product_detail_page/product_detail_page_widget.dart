@@ -421,13 +421,14 @@ class _ProductDetailPageWidgetState extends State<ProductDetailPageWidget>
                                                     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('تعذر تحميل اختيارات النوع واللون. أعد فتح المنتج.')));
                                                     return;
                                                   }
-                                                  await showModalBottomSheet<void>(
+                                                  final added=await showModalBottomSheet<bool>(
                                                     context:context,isScrollControlled:true,backgroundColor:Colors.transparent,
                                                     builder:(ctx)=>Padding(padding:MediaQuery.viewInsetsOf(ctx),child:VariationBottomSheetWidget(
                                                       qty:_model.qty,attributesList:attrs,allVariationsList:variants,
                                                       parentName:product['name']?.toString(),
                                                     )),
                                                   );
+                                                  if(added==true&&mounted)await showLegacyCosmeticCartSummary(context);
                                                 }else{
                                                   await addLegacyCosmeticProduct(context,product:product,quantity:_model.qty);
                                                 }
