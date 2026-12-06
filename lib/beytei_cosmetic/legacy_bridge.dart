@@ -100,28 +100,30 @@ class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with Wi
   final cart=CosmeticCart.instance, api=CosmeticApi.guest;
   StreamSubscription<String>? tokens;
   Timer? calls, registrationRetry;
-  bool syncing=false, opened=false;
+  bool syncing=false, opened=false, checkingCall=false;
   int retries=0;
   @override void initState(){
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     cart.addListener(_cartChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_){if(mounted)unawaited(_sync(first:true));});
+    WidgetsBinding.instance.addPostFrameCallback((_){if(mounted)unawaited(_sync());});
     tokens=FirebaseMessaging.instance.onTokenRefresh.listen((token){
       if(mounted)unawaited(_sync());
     });
     calls=Timer.periodic(const Duration(seconds:6),(_){
-      if(mounted&&ModalRoute.of(context)?.isCurrent==true&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(checkIncoming(context,api));
+      if(mounted&&ModalRoute.of(context)?.isCurrent==true&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(_checkCall());
     });
   }
-  void _cartChanged(){if(mounted)FFAppState().update(()=>FFAppState().cartCount=cart.count.toString());}
-  Future<void> _sync({bool first=false})async{
+  Future<void> _checkCall() async {if(checkingCall)return;checkingCall=true;try{await checkIncoming(context,api);}finally{checkingCall=false;}}
+  void _cartChanged(){if(mounted&&FFAppState().cartCount!=cart.count.toString())FFAppState().update(()=>FFAppState().cartCount=cart.count.toString());}
+  void _scheduleRegistrationRetry(){if(!mounted||retries>=2)return;retries++;registrationRetry?.cancel();registrationRetry=Timer(const Duration(seconds:12),(){if(mounted&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(_sync());});}
+  Future<void> _sync()async{
     if(!mounted||syncing)return;
     syncing=true;
     try{
       await cart.load();_cartChanged();if(!mounted)return;
       final prefs=await SharedPreferences.getInstance();bool ask=false;
-      if(first&&!(prefs.getBool('bc1_notifications_prompted')??false)){
+      if(!opened&&!(prefs.getBool('bc1_notifications_prompted')??false)){
         final status=await FirebaseMessaging.instance.getNotificationSettings();
         ask=status.authorizationStatus==AuthorizationStatus.notDetermined;
         await prefs.setBool('bc1_notifications_prompted',true);
@@ -132,10 +134,10 @@ class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with Wi
       if(mounted&&result['token_registered']!=true&&retries<2){
         final permission=await FirebaseMessaging.instance.getNotificationSettings();
         if(mounted&&(permission.authorizationStatus==AuthorizationStatus.authorized||permission.authorizationStatus==AuthorizationStatus.provisional)){
-          retries++;registrationRetry?.cancel();registrationRetry=Timer(const Duration(seconds:12),(){if(mounted&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(_sync());});
+          _scheduleRegistrationRetry();
         }
       }else if(result['token_registered']==true){registrationRetry?.cancel();}
-    }catch(_){}finally{syncing=false;}
+    }catch(_){_scheduleRegistrationRetry();}finally{syncing=false;}
   }
   @override void didChangeAppLifecycleState(AppLifecycleState s){
     if(s==AppLifecycleState.resumed&&mounted&&ModalRoute.of(context)?.isCurrent==true)unawaited(_sync());
