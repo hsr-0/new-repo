@@ -793,8 +793,7 @@ class _SearchPageWidgetState extends State<SearchPageWidget> with RouteAware {
                                                                                 hoverColor: Colors.transparent,
                                                                                 highlightColor: Colors.transparent,
                                                                                 onTap: () async {
-                                                                                  if (FFAppState().isLogin) {
-                                                                                    await action_blocks.addorRemoveFavourite(
+                                                                                  await action_blocks.addorRemoveFavourite(
                                                                                       context,
                                                                                       id: getJsonField(
                                                                                         searchListItem,
@@ -802,35 +801,7 @@ class _SearchPageWidgetState extends State<SearchPageWidget> with RouteAware {
                                                                                       ).toString(),
                                                                                     );
                                                                                     safeSetState(() {});
-                                                                                  } else {
-                                                                                    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                                                                                    ScaffoldMessenger.of(context).showSnackBar(
-                                                                                      SnackBar(
-                                                                                        content: Text(
-                                                                                          FFLocalizations.of(context).getVariableText(
-                                                                                            enText: 'Please log in first',
-                                                                                            arText: 'الرجاء تسجيل الدخول أولاً',
-                                                                                          ),
-                                                                                          style: TextStyle(
-                                                                                            fontFamily: 'SF Pro Display',
-                                                                                            color: FlutterFlowTheme.of(context).primaryText,
-                                                                                          ),
-                                                                                        ),
-                                                                                        duration: Duration(milliseconds: 2000),
-                                                                                        backgroundColor: FlutterFlowTheme.of(context).secondary,
-                                                                                        action: SnackBarAction(
-                                                                                          label: FFLocalizations.of(context).getVariableText(
-                                                                                            enText: 'Login',
-                                                                                            arText: 'تسجيل الدخول',
-                                                                                          ),
-                                                                                          textColor: FlutterFlowTheme.of(context).primary,
-                                                                                          onPressed: () async {
-                                                                                            context.pushNamed(SignInPageWidget.routeName);
-                                                                                          },
-                                                                                        ),
-                                                                                      ),
-                                                                                    );
-                                                                                  }
+                                                                                  
                                                                                 },
                                                                                 child: Container(
                                                                                   width: 24.0,
