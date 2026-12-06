@@ -335,9 +335,7 @@ class _ProductDetailPageCopyWidgetState
                                                     ),
                                                   ),
                                                 ),
-                                                if ((FFAppState().cartCount !=
-                                                        '0') &&
-                                                    FFAppState().isLogin)
+                                                if ((int.tryParse(FFAppState().cartCount) ?? 0) > 0)
                                                   Container(
                                                     decoration: BoxDecoration(
                                                       color:
