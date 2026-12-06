@@ -1,4 +1,5 @@
-import '';
+import '/beytei_cosmetic/legacy_bridge.dart';
+import '/beytei_cosmetic/api.dart' show asJson;
 import '../../../flutter_flow/nav/page_transition.dart';
 import '/backend/api_requests/api_calls.dart';
 import '/flutter_flow/flutter_flow_expanded_image_view.dart';
@@ -60,6 +61,7 @@ class _ProductDetailPageCopyWidgetState
   @override
   void initState() {
     super.initState();
+    trackLegacyCosmeticProduct();
     _model = createModel(context, () => ProductDetailPageCopyModel());
 
     // On page load action.
@@ -3052,131 +3054,34 @@ class _ProductDetailPageCopyWidgetState
                                         onPressed: _model.process
                                             ? null
                                             : () async {
-                                                if (FFAppState().isLogin ==
-                                                    true) {
-                                                  if ('outofstock' ==
-                                                      getJsonField(
-                                                        widget!.productDetail,
-                                                        r'''$.stock_status''',
-                                                      ).toString()) {
-                                                    await actions
-                                                        .showCustomToastTop(
-                                                      'Producrt is out of stock',
-                                                    );
-                                                  } else {
-                                                    if ((functions
-                                                            .jsonToListConverter(
-                                                                getJsonField(
-                                                              widget!
-                                                                  .productDetail,
-                                                              r'''$.attributes''',
-                                                              true,
-                                                            )!)
-                                                            .isNotEmpty) &&
-                                                        (PlantShopGroup
-                                                                    .productVariationsCall
-                                                                    .variationsList(
-                                                                  (_model.productVariation
-                                                                          ?.jsonBody ??
-                                                                      ''),
-                                                                ) !=
-                                                                null &&
-                                                            (PlantShopGroup
-                                                                    .productVariationsCall
-                                                                    .variationsList(
-                                                              (_model.productVariation
-                                                                      ?.jsonBody ??
-                                                                  ''),
-                                                            ))!
-                                                                .isNotEmpty)) {
-                                                      await showModalBottomSheet(
-                                                        isScrollControlled:
-                                                            true,
-                                                        backgroundColor:
-                                                            Colors.transparent,
-                                                        enableDrag: false,
-                                                        context: context,
-                                                        builder: (context) {
-                                                          return GestureDetector(
-                                                            onTap: () {
-                                                              FocusScope.of(
-                                                                      context)
-                                                                  .unfocus();
-                                                              FocusManager
-                                                                  .instance
-                                                                  .primaryFocus
-                                                                  ?.unfocus();
-                                                            },
-                                                            child: Padding(
-                                                              padding: MediaQuery
-                                                                  .viewInsetsOf(
-                                                                      context),
-                                                              child:
-                                                                  VariationBottomSheetWidget(
-                                                                qty: _model.qty,
-                                                                attributesList:
-                                                                    getJsonField(
-                                                                  widget!
-                                                                      .productDetail,
-                                                                  r'''$.attributes''',
-                                                                  true,
-                                                                )!,
-                                                                allVariationsList:
-                                                                    PlantShopGroup
-                                                                        .productVariationsCall
-                                                                        .variationsList(
-                                                                  (_model.productVariation
-                                                                          ?.jsonBody ??
-                                                                      ''),
-                                                                )!,
-                                                              ),
-                                                            ),
-                                                          );
-                                                        },
-                                                      ).then((value) =>
-                                                          safeSetState(() {}));
-                                                    } else {
-                                                      await action_blocks
-                                                          .addtoCartAction(
-                                                        context,
-                                                        id: getJsonField(
-                                                          widget!.productDetail,
-                                                          r'''$.id''',
-                                                        ),
-                                                        quantity: _model.qty
-                                                            .toString(),
-                                                        variation: functions
-                                                            .addToCartListConverter(
-                                                                getJsonField(
-                                                                  widget!
-                                                                      .productDetail,
-                                                                  r'''$.attributes''',
-                                                                  true,
-                                                                )!,
-                                                                (getJsonField(
-                                                                  widget!
-                                                                      .productDetail,
-                                                                  r'''$.attributes''',
-                                                                  true,
-                                                                ) as List)
-                                                                    .map<String>(
-                                                                        (s) => s
-                                                                            .toString())
-                                                                    .toList()!),
-                                                      );
-                                                      safeSetState(() {});
-                                                    }
-                                                  }
-                                                } else {
-                                                  context.pushNamed(
-                                                      SignInPageWidget
-                                                          .routeName);
-
-                                                  await actions
-                                                      .showCustomToastTop(
-                                                    'Please log in first',
-                                                  );
+                                                final raw=widget.productDetail;
+                                                if(raw is! Map){
+                                                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('تعذر عرض المنتج')));
+                                                  return;
                                                 }
+                                                final product=asJson(raw);
+                                                if(product['stock_status']=='outofstock'||product['purchasable']==false){
+                                                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('المنتج غير متوفر حالياً')));
+                                                  return;
+                                                }
+                                                if(product['type']=='variable'){
+                                                  final attrs=(product['attributes'] is List?product['attributes'] as List:const []).where((a)=>a is Map&&a['variation']==true).toList();
+                                                  final variants=PlantShopGroup.productVariationsCall.variationsList(_model.productVariation?.jsonBody??'');
+                                                  if(attrs.isEmpty||variants==null||variants.isEmpty){
+                                                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('تعذر تحميل اختيارات النوع واللون. أعد فتح المنتج.')));
+                                                    return;
+                                                  }
+                                                  await showModalBottomSheet<void>(
+                                                    context:context,isScrollControlled:true,backgroundColor:Colors.transparent,
+                                                    builder:(ctx)=>Padding(padding:MediaQuery.viewInsetsOf(ctx),child:VariationBottomSheetWidget(
+                                                      qty:_model.qty,attributesList:attrs,allVariationsList:variants,
+                                                      parentName:product['name']?.toString(),
+                                                    )),
+                                                  );
+                                                }else{
+                                                  await addLegacyCosmeticProduct(context,product:product,quantity:_model.qty);
+                                                }
+                                                if(mounted)safeSetState((){});
                                               },
                                         text:
                                             FFLocalizations.of(context).getText(
