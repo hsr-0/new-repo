@@ -99,15 +99,16 @@ class CosmeticLegacyServices extends StatefulWidget {
 class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with WidgetsBindingObserver {
   final cart=CosmeticCart.instance, api=CosmeticApi.guest;
   StreamSubscription<String>? tokens;
-  Timer? calls;
+  Timer? calls, registrationRetry;
   bool syncing=false, opened=false;
+  int retries=0;
   @override void initState(){
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     cart.addListener(_cartChanged);
     WidgetsBinding.instance.addPostFrameCallback((_){if(mounted)unawaited(_sync(first:true));});
     tokens=FirebaseMessaging.instance.onTokenRefresh.listen((token){
-      if(mounted)unawaited(api.registerToken(token).then<void>((_){}).catchError((_){}));
+      if(mounted)unawaited(_sync());
     });
     calls=Timer.periodic(const Duration(seconds:6),(_){
       if(mounted&&ModalRoute.of(context)?.isCurrent==true&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(checkIncoming(context,api));
@@ -126,14 +127,20 @@ class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with Wi
         await prefs.setBool('bc1_notifications_prompted',true);
       }
       if(!mounted)return;
-      await api.sync(ask:ask,cartCount:cart.count,event:!opened?'section_open':null);
+      final result=await api.sync(ask:ask,cartCount:cart.count,event:!opened?'section_open':null);
       opened=true;
+      if(mounted&&result['token_registered']!=true&&retries<2){
+        final permission=await FirebaseMessaging.instance.getNotificationSettings();
+        if(mounted&&(permission.authorizationStatus==AuthorizationStatus.authorized||permission.authorizationStatus==AuthorizationStatus.provisional)){
+          retries++;registrationRetry?.cancel();registrationRetry=Timer(const Duration(seconds:12),(){if(mounted&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(_sync());});
+        }
+      }else if(result['token_registered']==true){registrationRetry?.cancel();}
     }catch(_){}finally{syncing=false;}
   }
   @override void didChangeAppLifecycleState(AppLifecycleState s){
     if(s==AppLifecycleState.resumed&&mounted&&ModalRoute.of(context)?.isCurrent==true)unawaited(_sync());
   }
-  @override void dispose(){cart.removeListener(_cartChanged);WidgetsBinding.instance.removeObserver(this);tokens?.cancel();calls?.cancel();super.dispose();}
+  @override void dispose(){cart.removeListener(_cartChanged);WidgetsBinding.instance.removeObserver(this);tokens?.cancel();calls?.cancel();registrationRetry?.cancel();super.dispose();}
   @override Widget build(BuildContext context)=>cosmeticArabic(context,widget.child);
 }
 
@@ -198,7 +205,7 @@ class _CosmeticManagerAccessState extends State<CosmeticManagerAccess>{
   }
   void _down(PointerDownEvent e){
     if(pointer!=null||busy)return;pointer=e.pointer;origin=e.position;opened=false;moving=false;hold?.cancel();
-    hold=Timer(const Duration(seconds:3),(){if(mounted&&pointer!=null&&!moving){opened=true;unawaited(_open(deliberate:true));}});
+    hold=Timer(const Duration(seconds:3),(){if(mounted&&pointer!=null&&!moving){opened=true;pointer=null;unawaited(_open(deliberate:true));}});
   }
   void _move(PointerMoveEvent e){if(pointer==e.pointer&&origin!=null&&(e.position-origin!).distance>14){moving=true;hold?.cancel();}}
   void _up(PointerUpEvent e){if(pointer!=e.pointer)return;hold?.cancel();pointer=null;if(!opened&&!moving)unawaited(_open(deliberate:false));}
