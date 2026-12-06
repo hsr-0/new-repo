@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '/app_state.dart';
@@ -59,6 +60,31 @@ Future<bool> addLegacyCosmeticProduct(BuildContext context, {
     if(context.mounted) cosmeticToast(context,e);
     return false;
   }
+}
+
+/// Match by attribute ID (or name for custom attributes), not array order.
+/// An unspecified Woo option cannot be represented as an exact order line.
+dynamic matchLegacyCosmeticVariation(List<dynamic> variations,List<dynamic> attributes,List<String> options){
+  if(attributes.length!=options.length||options.any((v)=>v.trim().isEmpty))return null;
+  String norm(dynamic v)=>text(v).trim().toLowerCase();
+  bool sameAttribute(Map a,Map b){
+    final ai=integer(a['id']),bi=integer(b['id']);
+    if(ai>0&&bi>0)return ai==bi;
+    return norm(a['name'])==norm(b['name'])&&norm(a['name']).isNotEmpty;
+  }
+  final matches=<Map>[];
+  for(final v in variations.whereType<Map>()){
+    if(v['attributes'] is! List||v['stock_status']=='outofstock'||v['purchasable']==false)continue;
+    final va=(v['attributes'] as List).whereType<Map>().toList();
+    if(va.length!=attributes.length)continue;
+    bool matchesAll=true;
+    for(int i=0;i<attributes.length;i++){
+      final a=attributes[i];
+      if(a is! Map||!va.any((b)=>sameAttribute(a,b)&&norm(b['option'])==norm(options[i]))){matchesAll=false;break;}
+    }
+    if(matchesAll&&integer(v['id'])>0)matches.add(v);
+  }
+  return matches.length==1?matches.single:null;
 }
 
 void trackLegacyCosmeticProduct() {
