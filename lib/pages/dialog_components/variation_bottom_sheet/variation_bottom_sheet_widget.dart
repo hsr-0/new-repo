@@ -1,4 +1,4 @@
-import '';
+import '/beytei_cosmetic/legacy_bridge.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/flutter_flow/flutter_flow_widgets.dart';
@@ -22,11 +22,13 @@ class VariationBottomSheetWidget extends StatefulWidget {
     int? qty,
     required this.attributesList,
     required this.allVariationsList,
+    this.parentName,
   }) : this.qty = qty ?? 1;
 
   final int qty;
   final List<dynamic>? attributesList;
   final List<dynamic>? allVariationsList;
+  final String? parentName;
 
   @override
   State<VariationBottomSheetWidget> createState() =>
@@ -275,12 +277,7 @@ class _VariationBottomSheetWidgetState extends State<VariationBottomSheetWidget>
                                         (_) => value,
                                       );
                                       safeSetState(() {});
-                                      _model.productDetail =
-                                          functions.findVariations(
-                                              widget!.allVariationsList!
-                                                  .toList(),
-                                              _model.selectedValuesList
-                                                  .toList());
+                                      _model.productDetail = matchLegacyCosmeticVariation(widget.allVariationsList!.toList(),widget.attributesList!.toList(),_model.selectedValuesList.toList());
                                       safeSetState(() {});
                                     },
                                   ),
@@ -579,21 +576,8 @@ class _VariationBottomSheetWidgetState extends State<VariationBottomSheetWidget>
                                         ),
                                       );
                                     } else {
-                                      _model.success =
-                                          await action_blocks.addtoCartAction(
-                                        context,
-                                        id: getJsonField(
-                                          _model.productDetail,
-                                          r'''$.id''',
-                                        ),
-                                        quantity: _model.qty.toString(),
-                                        variation:
-                                            functions.addToCartListConverter(
-                                                widget!.attributesList!
-                                                    .toList(),
-                                                _model.selectedValuesList
-                                                    .toList()),
-                                      );
+                                      _model.success = await addLegacyCosmeticProduct(context,product:_model.productDetail,quantity:_model.qty,parentName:widget.parentName);
+                                      if (!mounted) return;
                                       if (_model.success!) {
                                         Navigator.pop(context);
                                       }
