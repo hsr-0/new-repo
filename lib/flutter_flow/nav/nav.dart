@@ -1,3 +1,4 @@
+import '../../beytei_cosmetic/cosmetic_page.dart';
 import 'dart:async';
 
 import 'package:cosmetic_store/flutter_flow/nav/page_transition.dart';
@@ -136,6 +137,13 @@ GoRouter createRouter(AppStateNotifier appStateNotifier) => GoRouter(
       name: 'SplashHomePage',
       path: '/splash-home',
       builder: (context, _) => const SplashHomePageWidget(),
+    ),
+
+    // Beytei Cosmetic V1 (isolated; legacy splash remains available)
+    FFRoute(
+      name: 'CosmeticV1',
+      path: '/cosmetic-v1',
+      builder: (context, _) => const CosmeticHome(),
     ),
 
     // ✅ splash القديمة الخاصة بالكوزمتك

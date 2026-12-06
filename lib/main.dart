@@ -1,3 +1,4 @@
+import 'beytei_cosmetic/cosmetic_page.dart';
 import 'dart:async';
 import 'beytei_growth/growth_tracking.dart';
 import 'dart:convert';
@@ -234,6 +235,10 @@ void _handleNotificationOpen(Map<String, dynamic> data, String? messageId) {
 }
 
 void handleNotificationClick(Map<String, dynamic> data) {
+  if (const {'cosmetic_order', 'cosmetic_chat', 'cosmetic_call', 'cosmetic_marketing'}.contains(data['type'])) {
+    CosmeticEntry.openNotification(appNavigatorKey, data);
+    return;
+  }
   if (data['type'] == 'beytei_growth') {
     BeyteiGrowth.instance.record('notification_open', messageId: int.tryParse(data['growth_message_id']?.toString() ?? ''));
     return; // No changes to the existing call, chat or tracking routes.
@@ -382,6 +387,23 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
 
 void _showLocalNotification(RemoteMessage message) {
+  if (message.data['type']?.toString().startsWith('cosmetic_') == true && Platform.isIOS) return;
+  if (message.data['type'] == 'cosmetic_marketing') {
+    const details = AndroidNotificationDetails(
+      'beytei_cosmetic_marketing', 'عروض ونصائح كوزمتك بيتي',
+      channelDescription: 'إشعارات الكوزمتك الاختيارية',
+      importance: Importance.defaultImportance,
+      priority: Priority.defaultPriority, playSound: false,
+    );
+    flutterLocalNotificationsPlugin.show(
+      DateTime.now().millisecondsSinceEpoch.toSigned(31),
+      message.notification?.title ?? 'كوزمتك بيتي',
+      message.notification?.body ?? '',
+      const NotificationDetails(android: details),
+      payload: jsonEncode(message.data),
+    );
+    return;
+  }
   if (isVoipCall(message.data)) return;
   if (message.data['type'] == 'beytei_growth') {
     if (!BeyteiGrowth.enabled || !BeyteiGrowth.instance.marketing || Platform.isIOS) return;
@@ -774,6 +796,15 @@ void main() async {
     });
   }
 
+  try {
+    await flutterLocalNotificationsPlugin
+      .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+      ?.createNotificationChannel(const AndroidNotificationChannel(
+        'beytei_cosmetic_marketing', 'عروض ونصائح كوزمتك بيتي',
+        description: 'إشعارات الكوزمتك الاختيارية',
+        importance: Importance.defaultImportance, playSound: false,
+      ));
+  } catch (_) {}
   await FirebaseMessaging.instance.setForegroundNotificationPresentationOptions(
     alert: true,
     badge: true,

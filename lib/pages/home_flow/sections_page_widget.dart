@@ -951,7 +951,7 @@ class _SectionsPageWidgetState extends State<SectionsPageWidget>
                       context: context,
                       title: 'بوتيك وكوزمتك بيتي',
                       imagePath: 'assets/images/cosmetics.png',
-                      onTap: () { _openedAnySection = true; context.push('/splash'); },
+                      onTap: () { _openedAnySection = true; context.push('/cosmetic-v1'); },
                     ),
                   ],
                 ),
