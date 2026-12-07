@@ -1,4 +1,6 @@
 import 'beytei_cosmetic/cosmetic_page.dart';
+import 'beytei_cosmetic/native_calls.dart';
+import 'beytei_cosmetic/communication.dart' show CosmeticNativeCallView, cosmeticLocalCallIsOpen;
 import 'dart:async';
 import 'beytei_growth/growth_tracking.dart';
 import 'dart:convert';
@@ -235,6 +237,8 @@ void _handleNotificationOpen(Map<String, dynamic> data, String? messageId) {
 }
 
 void handleNotificationClick(Map<String, dynamic> data) {
+  if (data['type']=='cosmetic_voip') {unawaited(showCosmeticNativeIncoming(data));return;}
+  if (data['type']=='cosmetic_cancel') {unawaited(cancelCosmeticNative(data));return;}
   if (const {'cosmetic_order', 'cosmetic_chat', 'cosmetic_call', 'cosmetic_marketing'}.contains(data['type'])) {
     CosmeticEntry.openNotification(appNavigatorKey, data);
     return;
@@ -368,6 +372,8 @@ Future<void> showIncomingCall(Map<String, dynamic> data) async {
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   await Firebase.initializeApp();
+  if (message.data['type']=='cosmetic_voip') {await showCosmeticNativeIncoming(message.data);return;}
+  if (message.data['type']=='cosmetic_cancel') {await cancelCosmeticNative(message.data);return;}
   print("🔥 [Background] Message: ${message.messageId}");
   print("🔥 [Background] Data: ${message.data}");
 
@@ -463,6 +469,7 @@ Future<void> _handleTokenRefresh() async {
   FirebaseMessaging.instance.onTokenRefresh.listen((newToken) async {
     print("🔄 [FCM] Token refreshed");
     await _saveAndRegisterToken(newToken);
+    unawaited(syncExistingCosmeticDevices(force:true));
   });
 }
 
@@ -750,6 +757,9 @@ void main() async {
   _handleTokenRefresh();
 
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+  if (Platform.isAndroid) {
+    try {await FlutterCallkitIncoming.onBackgroundMessage(cosmeticCallBackgroundEvent);} catch (_) {}
+  }
 
   const AndroidInitializationSettings initializationSettingsAndroid = AndroidInitializationSettings('@mipmap/ic_launcher');
   // Request iOS permissions after a scene and the first frame exist.
@@ -815,6 +825,8 @@ void main() async {
   // ✅ معالجة رسائل FCM في الواجهة الأمامية
   // =======================================================================
   FirebaseMessaging.onMessage.listen((RemoteMessage message) async {
+    if (message.data['type']=='cosmetic_voip') {await showCosmeticNativeIncoming(message.data);return;}
+    if (message.data['type']=='cosmetic_cancel') {await cancelCosmeticNative(message.data);return;}
     print("🔔 [FCM] Foreground: ${message.data}");
 
     if (isCancelCall(message.data)) {
@@ -867,7 +879,20 @@ class MyApp extends StatefulWidget {
       context.findAncestorStateOfType<_MyAppState>()!;
 }
 
-class _MyAppState extends State<MyApp> {
+class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+  Timer? _cosmeticRegistrationRetry;
+  bool get _otherCosmeticCall=>activeCallNotifier.value!=null||cosmeticLocalCallIsOpen;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state){
+    if(state==AppLifecycleState.resumed){
+      unawaited(syncExistingCosmeticDevices());
+      unawaited(restoreCosmeticAccepted(otherCall:_otherCosmeticCall));
+    }
+  }
+  @override
+  void dispose(){
+    _cosmeticRegistrationRetry?.cancel();WidgetsBinding.instance.removeObserver(this);super.dispose();
+  }
   Locale? _locale = FFLocalizations.getStoredLocale();
   Locale? get locale => _locale;
   ThemeMode _themeMode = ThemeMode.system;
@@ -883,7 +908,7 @@ class _MyAppState extends State<MyApp> {
     super.initState();
     _appStateNotifier = AppStateNotifier.instance;
     _router = createRouter(_appStateNotifier);
-
+    WidgetsBinding.instance.addObserver(this);
     _setupCallKitListener();
 
     // 🔥 مستمع Native iOS فقط على iOS (Android غير متأثر)
@@ -896,6 +921,11 @@ class _MyAppState extends State<MyApp> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       await _checkTerminatedCall();
+      await restoreCosmeticAccepted(otherCall:_otherCosmeticCall);
+      if(WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed){
+        unawaited(syncExistingCosmeticDevices());
+        _cosmeticRegistrationRetry=Timer(const Duration(seconds:10),(){if(mounted&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)unawaited(syncExistingCosmeticDevices(force:true));});
+      }
 
       try {
         final message = await FirebaseMessaging.instance.getInitialMessage();
@@ -910,10 +940,10 @@ class _MyAppState extends State<MyApp> {
       if (!mounted) return;
       // إذا فتح التطبيق من مكالمة واردة، لا نغطيها بنافذة أذونات التشغيل.
       // نافذة الإذن عند الرد تُدار بواسطة ensureForCall() مباشرة.
-      if (activeCallNotifier.value == null) {
+      if (activeCallNotifier.value == null && !cosmeticNativeBusy && WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed) {
         await requestSecondaryPermissions();
       }
-      if (!mounted) return;
+      if (!mounted || cosmeticNativeBusy || WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed) return;
       await requestLocationPermissionOnly(); // كما في ملفك الأصلي، بلا تعديل
     });
 
@@ -932,6 +962,7 @@ class _MyAppState extends State<MyApp> {
         // before the scene is attached. Never connect LiveKit before acceptance.
         if (activeCallNotifier.value != null || calls is! List) return;
         for (final call in calls) {
+          if(cosmeticCallSignal(call))continue;
           if (call is! Map ||
               (call['isAccepted'] != true && call['accepted'] != true)) continue;
           final normalized = normalizeNativeCallPayload(Map<String, dynamic>.from(call));
@@ -948,7 +979,9 @@ class _MyAppState extends State<MyApp> {
       }
       if (calls is List && calls.isNotEmpty) {
         print("🚀 [App Launch] مكالمة نشطة موجودة!");
-        var firstCall = calls.first;
+        final nonCosmetic=calls.where((c)=>!cosmeticCallSignal(c)).toList();
+        if(nonCosmetic.isEmpty)return;
+        var firstCall = nonCosmetic.first;
 
         if (firstCall is Map) {
           activeCallNotifier.value = Map<String, dynamic>.from(firstCall);
@@ -998,6 +1031,12 @@ class _MyAppState extends State<MyApp> {
           event = arguments;
         }
 
+        if(event=='cosmetic_voip_token_changed'){unawaited(syncExistingCosmeticDevices(force:true));return;}
+        final cosmetic=cosmeticPayload(payload);
+        if(cosmetic!=null){
+          await handleCosmeticNativeEvent(event,cosmetic,otherCall:_otherCosmeticCall);
+          return;
+        }
         print("🍏 [Native iOS Call] event=$event");
         print("🍏 [Native iOS Call] payload=$payload");
 
@@ -1134,6 +1173,8 @@ class _MyAppState extends State<MyApp> {
         return;
       }
 
+      final cosmetic=cosmeticPayload(payload);
+      if(cosmetic!=null){await handleCosmeticNativeEvent(event??'',cosmetic,otherCall:_otherCosmeticCall);await _clearPendingNativeCall();return;}
       print("🍏 [Pending Native Call] event=$event");
 
       if (event == 'accept') {
@@ -1211,7 +1252,17 @@ class _MyAppState extends State<MyApp> {
   void _setupCallKitListener() {
     FlutterCallkitIncoming.onEvent.listen((dynamic event) async {
       if (event == null) return;
-
+      final cosmeticEvent=cosmeticEventName(event),cosmeticId=cosmeticEventId(event);
+      final cosmetic=await resolveCosmeticEvent(event);
+      if(cosmetic!=null||await isKnownCosmeticId(cosmeticId)){
+        if(cosmeticEvent=='mute'){
+          try{applyCosmeticSystemMute(cosmeticId,(event as dynamic).isMuted==true);}catch(_){}
+        }else if(!Platform.isIOS&&cosmetic!=null){
+          await handleCosmeticNativeEvent(cosmeticEvent,cosmetic,otherCall:_otherCosmeticCall);
+        }
+        return;
+      }
+      if(event.runtimeType.toString().contains('DidUpdateDevicePushTokenVoip')){unawaited(syncExistingCosmeticDevices(force:true));return;}
       print("📞 [CallKit Event] $event");
 
       String? eventType;
@@ -1371,6 +1422,13 @@ class _MyAppState extends State<MyApp> {
           body: Stack(
             children: [
               if (child != null) child,
+
+              // Cosmetic audio is owned by its headless coordinator. The
+              // overlay never routes through the driver/order call handler.
+              ValueListenableBuilder<Map<String,dynamic>?>(
+                valueListenable:cosmeticNativeActive,
+                builder:(context,payload,_)=>payload==null?const SizedBox.shrink():Positioned.fill(child:CosmeticNativeCallView(key:ValueKey(payload['uuid']),payload:payload)),
+              ),
 
               // 1. المكالمة الصوتية
               ValueListenableBuilder<Map<String, dynamic>?>(
