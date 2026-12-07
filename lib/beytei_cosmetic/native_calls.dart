@@ -245,7 +245,7 @@ Future<void> handleCosmeticNativeEvent(String event,Json raw,{bool otherCall=fal
     if(await _cancelled(id)){await closeCosmeticSystemCall(id);return;}
     if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id||!_accepting.add(id))return;
     try{
-      if(otherCall||cosmeticNativeActive.value!=null){await cosmeticNativeRequest(p,action:'decline');await _markFinished(id);await closeCosmeticSystemCall(id);return;}
+      if(otherCall||cosmeticNativeActive.value!=null){await cosmeticNativeRequest(p,action:'end');await _markFinished(id);await closeCosmeticSystemCall(id);return;}
       final result=await cosmeticNativeRequest(p,action:event=='resume'?'resume':'accept');
       if(await _cancelled(id)||result['state']!='accepted'||text(result['token']).isEmpty){
         await _markFinished(id);await closeCosmeticSystemCall(id);return;
