@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 
 typedef Json = Map<String, dynamic>;
 Json asJson(dynamic x) => Map<String, dynamic>.from(x as Map);
@@ -105,6 +106,20 @@ class CosmeticApi {
       throw CosmeticError('network','تعذر الاتصال حالياً، حاول مرة أخرى.',0);
     }
   }
+  Future<Json> nativeRegistration()async{
+    if(kIsWeb||![TargetPlatform.iOS,TargetPlatform.android].contains(defaultTargetPlatform))return {};
+    final ios=defaultTargetPlatform==TargetPlatform.iOS;
+    final result=<String,dynamic>{'native_calls':true,'call_platform':ios?'ios':'android'};
+    if(ios){
+      try{
+        final token=await FlutterCallkitIncoming.getDevicePushTokenVoIP().timeout(const Duration(seconds:4));
+        final clean=(token??'').trim().toLowerCase();
+        if(RegExp(r'^[a-f0-9]{64}$').hasMatch(clean))result['voip_token']=clean;
+        else if(clean.isEmpty)result['voip_token']='';
+      }catch(_){}
+    }
+    return result;
+  }
   Future<Json> sync({bool? marketing,int? cartCount,bool ask=false,String? event})async{
     // Permission must not be blocked by a guest API error.
     String? token;bool permitted=false;
@@ -120,14 +135,15 @@ class CosmeticApi {
         }
       }else{token='';}
     }catch(e){debugPrint('[CosmeticFCM] '+e.runtimeType.toString());}
-    final result=await post('/session',{if(token!=null)'fcm_token':token,if(marketing!=null)'marketing':marketing,if(cartCount!=null)'cart_count':cartCount,if(event!=null)'event':event});
-    return {...result,'notification_permitted':permitted,'token_registered':token!=null&&token.isNotEmpty};
+    final native=await nativeRegistration();
+    final result=await post('/session',{...native,if(token!=null)'fcm_token':token,if(marketing!=null)'marketing':marketing,if(cartCount!=null)'cart_count':cartCount,if(event!=null)'event':event});
+    return {...result,'notification_permitted':permitted,'token_registered':token!=null&&token.isNotEmpty,'voip_registered':native['call_platform']!='ios'||text(native['voip_token']).length==64};
   }
   Future<Json> event(String name)=>post('/session',{'event':name});
   Future<Json> registerToken(String token)async{
     final p=await FirebaseMessaging.instance.getNotificationSettings();
     if(p.authorizationStatus!=AuthorizationStatus.authorized&&p.authorizationStatus!=AuthorizationStatus.provisional)return {};
-    return post('/session',{'fcm_token':token});
+    return post('/session',{...await nativeRegistration(),'fcm_token':token});
   }
 }
 class CosmeticCart extends ChangeNotifier {
