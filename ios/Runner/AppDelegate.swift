@@ -10,6 +10,13 @@ import SystemConfiguration
 import Network
 import UserNotifications
 
+// Do not forward a per-call capability header through an HTTP redirect.
+private final class CosmeticCallNoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, CallkitIncomingAppDelegate {
 
@@ -86,6 +93,7 @@ import UserNotifications
     // A suspended app may pause timers; FCM and CallKit's own timeout remain
     // fallbacks. The backend state is always authoritative.
     private var ringStatusTimers: [String: Timer] = [:]
+    private lazy var cosmeticCallSession = URLSession(configuration: .ephemeral, delegate: CosmeticCallNoRedirect(), delegateQueue: nil)
 
     private func stopRingStatusWatch(uuid: String) {
         let key = uuid.uppercased()
@@ -107,6 +115,84 @@ import UserNotifications
         plugin.endCall(callData)
         writeLog("📴 Closing CallKit \(normalized) | \(reason)")
         return true
+    }
+
+    private func cosmeticInfo(_ payload: [String: Any]) -> [String: Any]? {
+        var data = payload
+        if let extra = payload["extra"] as? [String: Any] {
+            data.merge(extra) { _, new in new }
+        } else if let extra = payload["extra"] as? String,
+                  let bytes = extra.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] {
+            data.merge(object) { _, new in new }
+        }
+        guard data["call_scope"] as? String == "cosmetic",
+              let raw = (data["uuid"] ?? data["id"]) as? String,
+              let id = UUID(uuidString: raw),
+              let key = data["call_key"] as? String,
+              key.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { return nil }
+        data["id"] = id.uuidString.lowercased()
+        data["uuid"] = id.uuidString.lowercased()
+        return data
+    }
+
+    private func cosmeticRequest(_ data: [String: Any], action: String? = nil, completion: ((String?, Int) -> Void)? = nil) {
+        guard let p = cosmeticInfo(data), let id = p["uuid"] as? String,
+              let key = p["call_key"] as? String,
+              let url = URL(string: "https://cosmetic.beytei.com/wp-json/beytei-cosmetic/v1/native-calls/" + id) else {
+            completion?(nil, 0)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 5
+        request.setValue(key, forHTTPHeaderField: "X-Beytei-Call-Key")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if let action = action {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: ["action": action])
+        }
+        cosmeticCallSession.dataTask(with: request) { bytes, response, error in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard error == nil, code == 200, let bytes = bytes,
+                  let json = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
+                completion?(nil, code)
+                return
+            }
+            completion?(json["state"] as? String, code)
+        }.resume()
+    }
+
+    private func startCosmeticRingWatch(_ data: [String: Any], uuid: String) {
+        let key = uuid.uppercased()
+        stopRingStatusWatch(uuid: key)
+        let expiry = TimeInterval(String(describing: data["expires_at"] ?? "")) ?? (Date().timeIntervalSince1970 + 60)
+        var checking = false
+        func check() {
+            guard self.ringStatusTimers[key] != nil else { return }
+            if Date().timeIntervalSince1970 >= expiry {
+                self.endSpecificCall(uuid: key, reason: "cosmetic ringing deadline")
+                self.cosmeticRequest(data, action: "timeout")
+                return
+            }
+            if checking { return }
+            checking = true
+            self.cosmeticRequest(data) { [weak self] state, code in
+                DispatchQueue.main.async {
+                    checking = false
+                    guard let self = self, self.ringStatusTimers[key] != nil else { return }
+                    if code == 404 || code == 403 || ["ended", "declined", "missed"].contains(state ?? "") {
+                        self.endSpecificCall(uuid: key, reason: "cosmetic remote call ended")
+                    }
+                }
+            }
+        }
+        let timer = Timer(timeInterval: 2, repeats: true) { _ in check() }
+        ringStatusTimers[key] = timer
+        RunLoop.main.add(timer, forMode: .common)
+        check()
     }
 
     private func checkServerCallStatus(orderId: String, uuid: String) {
@@ -484,6 +570,10 @@ import UserNotifications
         writeLog("📞 CallKit: قبول المكالمة \(call.data.uuid)")
         action.fulfill()
         let callData = call.data.toJSON()
+        if let p = cosmeticInfo(callData), !flutterListenerReady {
+            // Native Answer is authoritative even while the Flutter listener is starting.
+            cosmeticRequest(p, action: "accept")
+        }
         DispatchQueue.main.async {
             self.notifyFlutterCallAccepted(data: callData)
         }
@@ -494,6 +584,11 @@ import UserNotifications
         writeLog("📵 CallKit: رفض المكالمة \(call.data.uuid)")
         action.fulfill()
         let callData = call.data.toJSON()
+        if let p = cosmeticInfo(callData) {
+            cosmeticRequest(p, action: "decline")
+            DispatchQueue.main.async { self.emitFlutterEvent("decline", data: p) }
+            return
+        }
         DispatchQueue.main.async {
             self.notifyFlutterCallEnded(data: callData)
         }
@@ -504,6 +599,11 @@ import UserNotifications
         writeLog("📴 CallKit: إنهاء المكالمة \(call.data.uuid)")
         action.fulfill()
         let callData = call.data.toJSON()
+        if let p = cosmeticInfo(callData) {
+            cosmeticRequest(p, action: "end")
+            DispatchQueue.main.async { self.emitFlutterEvent("end", data: p) }
+            return
+        }
         DispatchQueue.main.async {
             self.notifyFlutterCallEnded(data: callData)
         }
@@ -513,6 +613,11 @@ import UserNotifications
         stopRingStatusWatch(uuid: String(describing: call.data.uuid))
         writeLog("⌛ CallKit: انتهت مهلة الرنين للمكالمة \(call.data.uuid)")
         let callData = call.data.toJSON()
+        if let p = cosmeticInfo(callData) {
+            cosmeticRequest(p, action: "timeout")
+            DispatchQueue.main.async { self.emitFlutterEvent("timeout", data: p) }
+            return
+        }
         DispatchQueue.main.async {
             self.notifyFlutterCallEnded(data: callData)
         }
@@ -542,6 +647,7 @@ extension AppDelegate: PKPushRegistryDelegate {
         let deviceToken = credentials.token.map { String(format: "%02x", $0) }.joined()
         UserDefaults.standard.set(deviceToken, forKey: "flutter.voip_token")
         SwiftFlutterCallkitIncomingPlugin.sharedInstance?.setDevicePushTokenVoIP(deviceToken)
+        emitFlutterEvent("cosmetic_voip_token_changed", data: [:])
         writeLog("🔑 تم استلام توكن VoIP: \(deviceToken.prefix(15))... (الطول: \(deviceToken.count))")
     }
 
@@ -635,7 +741,12 @@ extension AppDelegate: PKPushRegistryDelegate {
         )
         callData.appName = "منصة بيتي"
         callData.avatar = avatar
-        callData.duration = 60000
+        let scopedCosmetic = payloadString("call_scope") == "cosmetic"
+        if scopedCosmetic, let expires = TimeInterval(payloadString("expires_at")) {
+            callData.duration = Int(max(1, min(60, expires - Date().timeIntervalSince1970)) * 1000)
+        } else {
+            callData.duration = 60000
+        }
 
         // Preserve all nested extra values (for example `test`) and normalize
         // connection fields from either the top level or nested `extra`.
@@ -680,25 +791,27 @@ extension AppDelegate: PKPushRegistryDelegate {
 
             DispatchQueue.main.async {
                 self.pushKitReceivedCount += 1
-                self.lastPushKitPayload = dict
+                // Do not expose a cosmetic call capability in diagnostic reports.
+                self.lastPushKitPayload = scopedCosmetic ? ["id": callUUID, "call_scope": "cosmetic"] : dict
                 self.callKitShownCount += 1
                 self.activeCallMap[UUID(uuidString: callUUID) ?? UUID()] = extraDict
-                UserDefaults.standard.set(extraDict, forKey: "call_\(callUUID)")
+                if !scopedCosmetic { UserDefaults.standard.set(extraDict, forKey: "call_\(callUUID)") }
 
                 self.writeLog("✅ اكتمل callback الخاص ببلاغ CallKit (UUID: \(callUUID))")
                 self.writeLog("ℹ️ عداد CallKit يعبّر عن اكتمال callback، وليس تأكيداً مستقلاً لظهور الواجهة")
 
-                let markerKey = "flutter.beytei_cancel_\(callUUID.uppercased())"
+                let markerKey = scopedCosmetic ? "flutter.bc108_cancel_\(callUUID.lowercased())" : "flutter.beytei_cancel_\(callUUID.uppercased())"
                 let cancelledAt = UserDefaults.standard.object(forKey: markerKey) as? Int ?? 0
                 let ageMillis = Int(Date().timeIntervalSince1970 * 1000) - cancelledAt
                 if cancelledAt > 0 && ageMillis >= 0 && ageMillis < 120000 {
                     self.endSpecificCall(uuid: callUUID, reason: "FCM cancellation arrived before PushKit")
                     UserDefaults.standard.removeObject(forKey: markerKey)
                 } else {
-                    self.startRingStatusWatch(
-                        orderId: extraDict["order_id"] as? String ?? "",
-                        uuid: callUUID
-                    )
+                    if scopedCosmetic {
+                        self.startCosmeticRingWatch(extraDict, uuid: callUUID)
+                    } else {
+                        self.startRingStatusWatch(orderId: extraDict["order_id"] as? String ?? "", uuid: callUUID)
+                    }
                     self.notifyFlutterIncomingCall(data: extraDict)
                 }
             }
@@ -709,6 +822,7 @@ extension AppDelegate: PKPushRegistryDelegate {
         guard type == .voIP else { return }
         UserDefaults.standard.removeObject(forKey: "flutter.voip_token")
         SwiftFlutterCallkitIncomingPlugin.sharedInstance?.setDevicePushTokenVoIP("")
+        emitFlutterEvent("cosmetic_voip_token_changed", data: [:])
         writeLog("⚠️ تم إبطال توكن VoIP")
     }
 }
