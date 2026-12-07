@@ -7,13 +7,14 @@ import 'api.dart';
 import 'cosmetic_page.dart';
 import 'ops_inbox.dart';
 import 'native_calls.dart';
-import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_ringtone_player/flutter_ringtone_player.dart';
 import 'package:vibration/vibration.dart';
 import 'dart:io';
+import 'package:audio_session/audio_session.dart';
 
 bool _callOpen=false, _startingCall=false;
-bool get cosmeticCallIsOpen=>_callOpen||_startingCall||cosmeticNativeBusy;
+bool get cosmeticLocalCallIsOpen=>_callOpen||_startingCall;
+bool get cosmeticCallIsOpen=>cosmeticLocalCallIsOpen||cosmeticNativeBusy;
 Future<void> checkIncoming(BuildContext context,CosmeticApi api,{int callId=0})async{
   if(cosmeticCallIsOpen||!context.mounted)return;
   try{final result=await api.get('/calls',query:callId>0?{'id':'$callId'}:null);final calls=callId>0?[result]:rows(result['items']);final candidates=calls.where((c)=>c['incoming']==true&&c['state']=='ringing'&&!['queued','sending','sent','unknown'].contains(c['native_delivery']));if(candidates.isNotEmpty&&context.mounted&&!_callOpen)await _openCall(context,api,candidates.first);}catch(_){}
@@ -54,38 +55,26 @@ class _CosmeticChatState extends State<CosmeticChat> {
 }
 class CosmeticCall extends StatefulWidget {
   final CosmeticApi api;final Json initial;
-  final Json? nativePayload;
-  final VoidCallback? onEnded;
-  const CosmeticCall({super.key,required this.api,required this.initial,this.nativePayload,this.onEnded});
+  const CosmeticCall({super.key,required this.api,required this.initial});
   @override State<CosmeticCall> createState()=>_CosmeticCallState();
 }
 class _CosmeticCallState extends State<CosmeticCall>{
-  late Json call;Timer? timer,toneTimer,clockTimer;lk.Room? room;
+  late Json call;Timer? timer,toneTimer,clockTimer,remoteTimeout;lk.Room? room;lk.EventsListener<lk.RoomEvent>? roomListener;bool speaker=true;
   bool joining=false,muted=false,closing=false,polling=false,acting=false,connected=false,ringingTone=false;
   String? error;DateTime? connectedAt;int elapsed=0,failedPolls=0;
   int get id=>integer(call['id']);String get state=>text(call['state']);
-  bool get native=>widget.nativePayload!=null;
-  String get uuid=>native?text(widget.nativePayload!['uuid']):text(call['uuid']);
   bool get incoming=>call['incoming']==true;
   bool get terminal=>['ended','declined','missed'].contains(state);
   @override void initState(){
     super.initState();call=widget.initial;
-    if(native){cosmeticNativeEnded.addListener(_systemEnded);cosmeticNativeMuted.addListener(_systemMute);}
     timer=Timer.periodic(const Duration(seconds:2),(_)=>unawaited(poll()));
     if(state=='accepted')unawaited(join());else unawaited(startTone());
     unawaited(poll());
   }
-  void _systemEnded(){
-    if(cosmeticUuid(cosmeticNativeEnded.value)==cosmeticUuid(uuid)&&!closing)unawaited(finish());
-  }
-  void _systemMute(){
-    if(!native||closing)return;
-    unawaited(setMuted(cosmeticNativeMuted.value));
-  }
   Future<void> startTone()async{
     // Native incoming ringtone belongs to CallKit/Android. Only the old
     // in-app fallback and outgoing ringback use local tones.
-    if(native||state!='ringing'||ringingTone||closing)return;
+    if(state!='ringing'||ringingTone||closing)return;
     ringingTone=true;
     Future<void> beep()async{
       if(!ringingTone||closing||state!='ringing')return;
@@ -109,11 +98,11 @@ class _CosmeticCallState extends State<CosmeticCall>{
     try{await FlutterRingtonePlayer().stop();}catch(_){}
     if(incoming){try{await Vibration.cancel();}catch(_){}}
   }
-  Future<Json> serverAction(String a)=>native?cosmeticNativeRequest(widget.nativePayload!,action:a):widget.api.post('/calls/$id',{'action':a});
+  Future<Json> serverAction(String a)=>widget.api.post('/calls/$id',{'action':a});
   Future<void> poll()async{
     if(polling||closing)return;polling=true;
     try{
-      final r=native?await cosmeticNativeRequest(widget.nativePayload!):await widget.api.get('/calls',query:{'id':'$id'});
+      final r=await widget.api.get('/calls',query:{'id':'$id'});
       if(!mounted||closing)return;
       failedPolls=0;
       setState(()=>call={...call,...r});
@@ -140,19 +129,33 @@ class _CosmeticCallState extends State<CosmeticCall>{
       if(!(await Permission.microphone.request()).isGranted)throw CosmeticError('microphone','يلزم السماح بالميكروفون لإجراء الاتصال.',400);
       if(!mounted||closing)return;
       // Renew the scoped LiveKit credential on a restored native call.
-      final fresh=native?await serverAction('resume'):await widget.api.get('/calls',query:{'id':'$id'});
+      final fresh=await widget.api.get('/calls',query:{'id':'$id'});
       if(!mounted||closing)return;
       if(fresh['state']!='accepted'){await finish();return;}
       setState(()=>call={...call,...fresh});
       if(text(call['url'])!='wss://call.beytei.com'||text(call['token']).isEmpty)throw CosmeticError('call_unavailable','الاتصال غير متاح.',503);
+      if(Platform.isIOS){
+        final audio=await AudioSession.instance;
+        await audio.configure(AudioSessionConfiguration(
+          avAudioSessionCategory:AVAudioSessionCategory.playAndRecord,
+          avAudioSessionCategoryOptions:AVAudioSessionCategoryOptions.allowBluetooth|AVAudioSessionCategoryOptions.defaultToSpeaker,
+          avAudioSessionMode:AVAudioSessionMode.voiceChat,
+          avAudioSessionRouteSharingPolicy:AVAudioSessionRouteSharingPolicy.defaultPolicy,
+        ));
+      }
+      if(!mounted||closing)return;
       r=lk.Room();room=r;
+      final listener=r.createListener();roomListener=listener;
+      listener.on<lk.ParticipantConnectedEvent>((_) {if(mounted&&!closing)remoteConnected();});
+      listener.on<lk.ParticipantDisconnectedEvent>((_) {if(!closing)unawaited(remoteEnded());});
+      listener.on<lk.RoomDisconnectedEvent>((_) {if(!closing)unawaited(remoteEnded());});
       await r.connect(text(call['url']),text(call['token']),roomOptions:const lk.RoomOptions()).timeout(const Duration(seconds:20));
       if(closing||!mounted){try{await r.disconnect();await r.dispose();}catch(_){}return;}
       await r.localParticipant?.setMicrophoneEnabled(!muted);
-      if(native){try{await FlutterCallkitIncoming.setCallConnected(uuid);}catch(_){}}
+      try{await lk.Hardware.instance.setSpeakerphoneOn(speaker);}catch(_){}
       if(!mounted||closing)return;
-      connectedAt=DateTime.now();setState(()=>connected=true);
-      clockTimer=Timer.periodic(const Duration(seconds:1),(_){if(mounted&&connectedAt!=null&&!closing)setState(()=>elapsed=DateTime.now().difference(connectedAt!).inSeconds);});
+      if(r.remoteParticipants.isNotEmpty)remoteConnected();
+      else {remoteTimeout?.cancel();remoteTimeout=Timer(const Duration(seconds:30),(){if(!closing&&!connected)unawaited(remoteEnded());});}
     }catch(_){
       if(!closing&&mounted)setState(()=>error='تعذر الاتصال الصوتي. تحقق من الميكروفون والإنترنت.');
       try{await r?.disconnect();await r?.dispose();}catch(_){}
@@ -161,6 +164,13 @@ class _CosmeticCallState extends State<CosmeticCall>{
       if(mounted&&!closing){await Future<void>.delayed(const Duration(milliseconds:650));await finish();}
     }finally{joining=false;}
   }
+  void remoteConnected(){
+    if(!mounted||closing||connected)return;
+    remoteTimeout?.cancel();connectedAt=DateTime.now();setState(()=>connected=true);
+    clockTimer=Timer.periodic(const Duration(seconds:1),(_){if(mounted&&connectedAt!=null&&!closing)setState(()=>elapsed=DateTime.now().difference(connectedAt!).inSeconds);});
+  }
+  Future<void> remoteEnded()async{if(closing)return;try{await serverAction('end');}catch(_){}await finish();}
+  Future<void> setSpeaker(bool v)async{try{await lk.Hardware.instance.setSpeakerphoneOn(v);if(mounted&&!closing)setState(()=>speaker=v);}catch(_){}}
   Future<void> setMuted(bool v)async{
     if(closing)return;
     try{await room?.localParticipant?.setMicrophoneEnabled(!v);if(mounted)setState(()=>muted=v);}catch(_){}
@@ -178,17 +188,15 @@ class _CosmeticCallState extends State<CosmeticCall>{
     }finally{if(mounted&&!closing)setState(()=>acting=false);}
   }
   Future<void> closeLocal()async{
-    if(closing)return;closing=true;timer?.cancel();clockTimer?.cancel();
-    await stopTone();final r=room;room=null;try{await r?.disconnect();await r?.dispose();}catch(_){}
+    if(closing)return;closing=true;timer?.cancel();clockTimer?.cancel();remoteTimeout?.cancel();
+    await stopTone();final l=roomListener,r=room;roomListener=null;room=null;try{await l?.dispose();}catch(_){}try{await r?.disconnect();await r?.dispose();}catch(_){}
   }
   Future<void> finish()async{
     if(closing)return;
     await closeLocal();
-    if(native)await finishCosmeticNative(widget.nativePayload!);
-    else if(mounted){if(widget.onEnded!=null)widget.onEnded!();else Navigator.of(context).pop();}
+    if(mounted)Navigator.of(context).pop();
   }
   @override void dispose(){
-    if(native){cosmeticNativeEnded.removeListener(_systemEnded);cosmeticNativeMuted.removeListener(_systemMute);}
     if(!closing){unawaited(serverAction('end').then<void>((_){}).catchError((_){ }));unawaited(closeLocal());}
     super.dispose();
   }
@@ -206,13 +214,53 @@ class _CosmeticCallState extends State<CosmeticCall>{
       const Spacer(),
       if(state=='accepted'&&connected)OutlinedButton.icon(
         style:OutlinedButton.styleFrom(foregroundColor:Colors.white,side:const BorderSide(color:Colors.white54)),
-        onPressed:acting?null:()async{await setMuted(!muted);if(native){try{await FlutterCallkitIncoming.muteCall(uuid,isMuted:muted);}catch(_){}}},
+        onPressed:acting?null:()=>setMuted(!muted),
         icon:Icon(muted?Icons.mic_off:Icons.mic),label:Text(muted?'تشغيل الميكروفون':'كتم الميكروفون')),
+      if(state=='accepted'&&room!=null)OutlinedButton.icon(style:OutlinedButton.styleFrom(foregroundColor:Colors.white),onPressed:()=>setSpeaker(!speaker),icon:Icon(speaker?Icons.volume_up:Icons.hearing),label:Text(speaker?'إلغاء مكبر الصوت':'مكبر الصوت')),
       const SizedBox(height:18),
       Row(mainAxisAlignment:MainAxisAlignment.spaceEvenly,children:[
         Column(children:[FloatingActionButton(heroTag:null,onPressed:acting?null:()=>action(state=='ringing'&&incoming?'decline':'end'),backgroundColor:Colors.red,foregroundColor:Colors.white,child:const Icon(Icons.call_end)),const SizedBox(height:8),const Text('إنهاء',style:TextStyle(color:Colors.white))]),
-        if(state=='ringing'&&incoming&&!native)Column(children:[FloatingActionButton(heroTag:null,onPressed:acting?null:()=>action('accept'),backgroundColor:Colors.green,foregroundColor:Colors.white,child:const Icon(Icons.call)),const SizedBox(height:8),const Text('رد',style:TextStyle(color:Colors.white))]),
+        if(state=='ringing'&&incoming)Column(children:[FloatingActionButton(heroTag:null,onPressed:acting?null:()=>action('accept'),backgroundColor:Colors.green,foregroundColor:Colors.white,child:const Icon(Icons.call)),const SizedBox(height:8),const Text('رد',style:TextStyle(color:Colors.white))]),
       ]),const SizedBox(height:36),
     ])),
   ));
+}
+
+
+/// The native call has a process-owned audio session: this screen is just
+/// presentation, not the owner of the room or the call's lifetime.
+class CosmeticNativeCallView extends StatefulWidget{
+  final Json payload;
+  const CosmeticNativeCallView({super.key,required this.payload});
+  @override State<CosmeticNativeCallView> createState()=>_CosmeticNativeCallViewState();
+}
+class _CosmeticNativeCallViewState extends State<CosmeticNativeCallView>{
+  Timer? timer;bool ending=false;
+  @override void initState(){
+    super.initState();
+    cosmeticNativeAudioState.addListener(changed);cosmeticNativeMuted.addListener(changed);cosmeticNativeSpeaker.addListener(changed);
+    timer=Timer.periodic(const Duration(seconds:1),(_)=>changed());
+  }
+  void changed(){if(mounted)setState((){});}
+  Future<void> end()async{if(ending)return;setState(()=>ending=true);await endCosmeticNativeAudio(widget.payload);}
+  @override void dispose(){timer?.cancel();cosmeticNativeAudioState.removeListener(changed);cosmeticNativeMuted.removeListener(changed);cosmeticNativeSpeaker.removeListener(changed);super.dispose();}
+  @override Widget build(BuildContext context){
+    final connected=cosmeticNativeAudioState.value=='connected';
+    final elapsed=cosmeticNativeConnectedAt==null?0:DateTime.now().difference(cosmeticNativeConnectedAt!).inSeconds;
+    final duration='${(elapsed~/60).toString().padLeft(2,'0')}:${(elapsed%60).toString().padLeft(2,'0')}';
+    final muted=cosmeticNativeMuted.value,speaker=cosmeticNativeSpeaker.value;
+    return rtl(Scaffold(backgroundColor:const Color(0xff102536),body:SafeArea(child:Column(children:[
+      const SizedBox(height:28),const Text('منصة بيتي',style:TextStyle(color:Colors.white70,fontSize:16)),const Spacer(),
+      const CircleAvatar(radius:58,backgroundColor:cosmeticBlue,child:Icon(Icons.spa_outlined,color:Colors.white,size:52)),const SizedBox(height:24),
+      Text(widget.payload['target_role']=='manager'?'زبون الكوزمتك':'خبيرة العناية',style:const TextStyle(fontSize:26,color:Colors.white,fontWeight:FontWeight.bold)),
+      const SizedBox(height:9),Text(ending?'جاري إنهاء الاتصال...':connected?'متصل • '+duration:'جاري فتح الصوت...',style:const TextStyle(color:Colors.white70,fontSize:17)),const Spacer(),
+      if(connected)Wrap(spacing:12,runSpacing:8,alignment:WrapAlignment.center,children:[
+        OutlinedButton.icon(style:OutlinedButton.styleFrom(foregroundColor:Colors.white),onPressed:ending?null:()=>setCosmeticNativeMute(!muted,updateSystem:true),icon:Icon(muted?Icons.mic_off:Icons.mic),label:Text(muted?'تشغيل الميكروفون':'كتم الميكروفون')),
+        OutlinedButton.icon(style:OutlinedButton.styleFrom(foregroundColor:Colors.white),onPressed:ending?null:()=>setCosmeticNativeSpeaker(!speaker),icon:Icon(speaker?Icons.volume_up:Icons.hearing),label:const Text('مكبر الصوت')),
+      ]),
+      const SizedBox(height:20),
+      FloatingActionButton(heroTag:null,backgroundColor:Colors.red,foregroundColor:Colors.white,onPressed:ending?null:end,child:const Icon(Icons.call_end)),
+      const SizedBox(height:8),const Text('إنهاء الاتصال',style:TextStyle(color:Colors.white)),const SizedBox(height:36),
+    ]))));
+  }
 }
