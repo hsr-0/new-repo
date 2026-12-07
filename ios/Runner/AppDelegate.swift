@@ -742,11 +742,7 @@ extension AppDelegate: PKPushRegistryDelegate {
         callData.appName = "منصة بيتي"
         callData.avatar = avatar
         let scopedCosmetic = payloadString("call_scope") == "cosmetic"
-        if scopedCosmetic, let expires = TimeInterval(payloadString("expires_at")) {
-            callData.duration = Int(max(1, min(60, expires - Date().timeIntervalSince1970)) * 1000)
-        } else {
-            callData.duration = 60000
-        }
+        callData.duration = 60000 // cosmetic server deadline is also checked by its scoped watcher
 
         // Preserve all nested extra values (for example `test`) and normalize
         // connection fields from either the top level or nested `extra`.
