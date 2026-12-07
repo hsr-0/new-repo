@@ -2,6 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:audio_session/audio_session.dart';
+import 'package:livekit_client/livekit_client.dart' as lk;
+import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_callkit_incoming/entities/call_kit_params.dart';
@@ -21,6 +25,14 @@ final Set<String> _finished={};
 final Set<String> _shown={};
 final Map<String,Json> _known={};
 final cosmeticNativeMuted=ValueNotifier<bool>(false);
+final cosmeticNativeAudioState=ValueNotifier<String>('connecting');
+final cosmeticNativeSpeaker=ValueNotifier<bool>(true);
+DateTime? cosmeticNativeConnectedAt;
+lk.Room? _nativeRoom;
+lk.EventsListener<lk.RoomEvent>? _nativeListener;
+Timer? _nativePoll;
+bool _nativeStopping=false,_nativePolling=false;
+int _nativeGeneration=0,_nativeFailures=0;
 String? _nativeMuteId;
 bool get cosmeticNativeBusy=>cosmeticNativeActive.value!=null||_accepting.isNotEmpty;
 const _channel=MethodChannel('beytei_native_call');
@@ -191,8 +203,8 @@ Future<void> closeCosmeticSystemCall(String id)async{
 Future<void> cancelCosmeticNative(Json raw)async{
   final p=cosmeticPayload(raw);if(p==null)return;final id=text(p['uuid']);
   await _markFinished(id);
-  if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id)cosmeticNativeEnded.value=id;
-  await closeCosmeticSystemCall(id);
+  if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id){cosmeticNativeEnded.value=id;await finishCosmeticNative(p);}
+  else await closeCosmeticSystemCall(id);
 }
 Future<void> showCosmeticNativeIncoming(Json raw)async{
   // iOS incoming call display is solely owned by PushKit + the shared
@@ -241,6 +253,7 @@ Future<void> handleCosmeticNativeEvent(String event,Json raw,{bool otherCall=fal
       await rememberCosmeticPayload(p);
       cosmeticNativeEnded.value=null;cosmeticNativeMuted.value=false;_nativeMuteId=id;
       cosmeticNativeActive.value={...p,'initial':result};
+      unawaited(startCosmeticNativeAudio(p,result));
     }catch(_){try{await cosmeticNativeRequest(p,action:'end');}catch(_){}await _markFinished(id);await closeCosmeticSystemCall(id);}
     finally{_accepting.remove(id);}
     return;
@@ -250,19 +263,103 @@ Future<void> handleCosmeticNativeEvent(String event,Json raw,{bool otherCall=fal
   await _markFinished(id);
   if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id)cosmeticNativeEnded.value=id;
   try{await cosmeticNativeRequest(p,action:event);}catch(_){}
+  if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id)await finishCosmeticNative(p);
 }
 Future<void> finishCosmeticNative(Json p)async{
   final id=text(p['uuid']);
   await _markFinished(id);
-  if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id){cosmeticNativeActive.value=null;cosmeticNativeMuted.value=false;_nativeMuteId=null;}
+  if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id){await stopCosmeticNativeAudio();cosmeticNativeActive.value=null;cosmeticNativeMuted.value=false;_nativeMuteId=null;}
   await closeCosmeticSystemCall(id);
 }
-Future<void> syncExistingCosmeticDevices()async{
-  for(final api in [CosmeticApi.guest,CosmeticApi.manager]){
+bool _syncingExisting=false;
+DateTime? _lastExistingSync;
+Future<void> syncExistingCosmeticDevices({bool force=false})async{
+  if(_syncingExisting||(!force&&_lastExistingSync!=null&&DateTime.now().difference(_lastExistingSync!).inSeconds<30))return;
+  _syncingExisting=true;_lastExistingSync=DateTime.now();
+  try{for(final api in [CosmeticApi.guest,CosmeticApi.manager]){
+    try{if(await CosmeticApi.storage.read(key:api.key)!=null)await api.sync();}catch(_){}
+  }}finally{_syncingExisting=false;}
+}
+
+void applyCosmeticSystemMute(String id,bool muted){if(_nativeMuteId==id)unawaited(setCosmeticNativeMute(muted));}
+Future<void> setCosmeticNativeMute(bool muted,{bool updateSystem=false})async{
+  cosmeticNativeMuted.value=muted;
+  try{await _nativeRoom?.localParticipant?.setMicrophoneEnabled(!muted);}catch(_){}
+  final id=_nativeMuteId;
+  if(updateSystem&&id!=null){try{await FlutterCallkitIncoming.muteCall(id,isMuted:muted);}catch(_){}}
+}
+Future<void> setCosmeticNativeSpeaker(bool speaker)async{
+  try{await lk.Hardware.instance.setSpeakerphoneOn(speaker);cosmeticNativeSpeaker.value=speaker;}catch(_){}
+}
+Future<void> stopCosmeticNativeAudio()async{
+  _nativeGeneration++;_nativePoll?.cancel();_nativePoll=null;_nativePolling=false;
+  final r=_nativeRoom,l=_nativeListener;_nativeRoom=null;_nativeListener=null;
+  try{await l?.dispose();}catch(_){}
+  try{await r?.disconnect();await r?.dispose();}catch(_){}
+  cosmeticNativeConnectedAt=null;
+  cosmeticNativeAudioState.value='ended';
+}
+Future<void> endCosmeticNativeAudio(Json p,{bool tellServer=true})async{
+  if(_nativeStopping||cosmeticUuid(cosmeticNativeActive.value?['uuid'])!=cosmeticUuid(p['uuid']))return;
+  _nativeStopping=true;
+  try{
+    await stopCosmeticNativeAudio();
+    if(tellServer){try{await cosmeticNativeRequest(p,action:'end');}catch(_){}}
+    await finishCosmeticNative(p);
+  }finally{_nativeStopping=false;}
+}
+Future<void> startCosmeticNativeAudio(Json p,Json result)async{
+  // The headless Flutter engine can join after a system Answer even if no
+  // Flutter screen or UIWindowScene is attached yet.
+  final generation=++_nativeGeneration;
+  bool valid()=>generation==_nativeGeneration&&cosmeticUuid(cosmeticNativeActive.value?['uuid'])==text(p['uuid']);
+  _nativeFailures=0;cosmeticNativeConnectedAt=null;cosmeticNativeAudioState.value='connecting';cosmeticNativeSpeaker.value=true;
+  _nativePoll?.cancel();
+  _nativePoll=Timer.periodic(const Duration(seconds:2),(_)async{
+    if(!valid()||_nativePolling)return;_nativePolling=true;
     try{
-      if(await CosmeticApi.storage.read(key:api.key)!=null)await api.sync();
-    }catch(_){}
+      final r=await cosmeticNativeRequest(p);
+      if(!valid())return;
+      _nativeFailures=0;
+      if(r['state']!='accepted')await endCosmeticNativeAudio(p,tellServer:false);
+    }on CosmeticError catch(e){
+      if(valid()&&(e.status==403||e.status==404))await endCosmeticNativeAudio(p,tellServer:false);
+      else if(valid()&&++_nativeFailures>=8)await endCosmeticNativeAudio(p);
+    }catch(_){if(valid()&&++_nativeFailures>=8)await endCosmeticNativeAudio(p);}
+    finally{if(valid())_nativePolling=false;}
+  });
+  lk.Room? r;
+  try{
+    var mic=await Permission.microphone.status;
+    if(!mic.isGranted&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed)mic=await Permission.microphone.request();
+    if(!valid())return;
+    if(!mic.isGranted)throw StateError('microphone');
+    if(Platform.isIOS){
+      final session=await AudioSession.instance;
+      await session.configure(AudioSessionConfiguration(
+        avAudioSessionCategory:AVAudioSessionCategory.playAndRecord,
+        avAudioSessionCategoryOptions:AVAudioSessionCategoryOptions.allowBluetooth|AVAudioSessionCategoryOptions.defaultToSpeaker,
+        avAudioSessionMode:AVAudioSessionMode.voiceChat,
+        avAudioSessionRouteSharingPolicy:AVAudioSessionRouteSharingPolicy.defaultPolicy,
+      ));
+    }
+    if(!valid())return;
+    if(text(result['url'])!='wss://call.beytei.com'||text(result['token']).isEmpty)throw StateError('credential');
+    r=lk.Room();_nativeRoom=r;
+    final l=r.createListener();_nativeListener=l;
+    l.on<lk.ParticipantDisconnectedEvent>((_) {if(valid())unawaited(endCosmeticNativeAudio(p));});
+    l.on<lk.RoomDisconnectedEvent>((_) {if(valid())unawaited(endCosmeticNativeAudio(p));});
+    await r.connect(text(result['url']),text(result['token']),roomOptions:const lk.RoomOptions(adaptiveStream:true,dynacast:true,defaultAudioPublishOptions:lk.AudioPublishOptions())).timeout(const Duration(seconds:20));
+    if(!valid()){try{await r.disconnect();await r.dispose();}catch(_){}return;}
+    await r.localParticipant?.setMicrophoneEnabled(!cosmeticNativeMuted.value);
+    if(!valid())return;
+    await setCosmeticNativeSpeaker(true);
+    try{await FlutterCallkitIncoming.setCallConnected(text(p['uuid']));}catch(_){}
+    if(!valid())return;
+    cosmeticNativeConnectedAt=DateTime.now();cosmeticNativeAudioState.value='connected';
+  }catch(_){
+    if(valid()){cosmeticNativeAudioState.value='failed';await endCosmeticNativeAudio(p);}
+    else if(r!=null){try{await r.disconnect();await r.dispose();}catch(_){}}
   }
 }
 
-void applyCosmeticSystemMute(String id,bool muted){if(_nativeMuteId==id)cosmeticNativeMuted.value=muted;}
