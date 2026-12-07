@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_callkit_incoming/entities/call_event.dart';
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_callkit_incoming/entities/call_kit_params.dart';
 import 'package:flutter_callkit_incoming/entities/android_params.dart';
@@ -119,7 +118,7 @@ Future<Json?> resolveCosmeticEvent(dynamic e)async{
   return knownCosmeticPayload(cosmeticEventId(e));
 }
 @pragma('vm:entry-point')
-Future<void> cosmeticCallBackgroundEvent(CallEvent event)async{
+Future<void> cosmeticCallBackgroundEvent(dynamic event)async{
   if(!Platform.isAndroid)return;
   final p=await resolveCosmeticEvent(event);if(p==null||!_keyValid(p))return;
   final action=cosmeticEventName(event),id=text(p['uuid']);
