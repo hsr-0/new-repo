@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_callkit_incoming/entities/call_event.dart';
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_callkit_incoming/entities/call_kit_params.dart';
 import 'package:flutter_callkit_incoming/entities/android_params.dart';
@@ -19,6 +20,9 @@ final cosmeticNativeEnded=ValueNotifier<String?>(null);
 final Set<String> _accepting={};
 final Set<String> _finished={};
 final Set<String> _shown={};
+final Map<String,Json> _known={};
+final cosmeticNativeMuted=ValueNotifier<bool>(false);
+String? _nativeMuteId;
 bool get cosmeticNativeBusy=>cosmeticNativeActive.value!=null||_accepting.isNotEmpty;
 const _channel=MethodChannel('beytei_native_call');
 final _uuidPattern=RegExp(r'^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$');
@@ -49,6 +53,7 @@ Json? cosmeticEventPayload(dynamic event){
   try{return cosmeticPayload((event as dynamic).body);}catch(_){}
   return cosmeticPayload(event);
 }
+String cosmeticEventId(dynamic event){try{return cosmeticUuid((event as dynamic).id);}catch(_){}try{return cosmeticUuid((event as dynamic).callKitParams.id);}catch(_){}return '';}
 String cosmeticEventName(dynamic event){
   final s=event.runtimeType.toString()+' '+event.toString();
   if(s.contains('CallEventActionCallAccept')||s.contains('actionCallAccept'))return 'accept';
@@ -56,6 +61,7 @@ String cosmeticEventName(dynamic event){
   if(s.contains('CallEventActionCallEnded')||s.contains('actionCallEnded'))return 'end';
   if(s.contains('CallEventActionCallTimeout')||s.contains('actionCallTimeout'))return 'timeout';
   if(s.contains('CallEventActionCallIncoming')||s.contains('actionCallIncoming'))return 'incoming';
+  if(s.contains('CallEventActionCallToggleMute'))return 'mute';
   return '';
 }
 bool _keyValid(Json p)=>RegExp(r'^[a-f0-9]{64}$').hasMatch(text(p['call_key']))&&_uuidPattern.hasMatch(text(p['uuid']))&&['guest','manager'].contains(p['target_role']);
@@ -71,6 +77,87 @@ Future<Json> cosmeticNativeRequest(Json p,{String? action})async{
     if(res.statusCode!=200)throw CosmeticError('call_unavailable','المكالمة غير متاحة.',res.statusCode);
     return asJson(jsonDecode(utf8.decode(res.bodyBytes)));
   }finally{client.close();}
+}
+Future<void> rememberCosmeticPayload(Json p)async{
+  if(!_keyValid(p))return;
+  final id=text(p['uuid']);_known[id]=p;
+  if(_known.length>30)_known.remove(_known.keys.first);
+  if(Platform.isAndroid){
+    try{
+      final prefs=await SharedPreferences.getInstance();
+      await prefs.setInt('bc108_owned_'+id,DateTime.now().millisecondsSinceEpoch);
+      await CosmeticApi.storage.write(key:'bc108_call_'+id,value:jsonEncode(p));
+      // Prune expired call capabilities; they are not account credentials.
+      final now=DateTime.now().millisecondsSinceEpoch;
+      for(final k in prefs.getKeys().where((k)=>k.startsWith('bc108_owned_')).toList()){
+        if(now-(prefs.getInt(k)??0)>7500000){
+          await CosmeticApi.storage.delete(key:'bc108_call_'+k.substring('bc108_owned_'.length));
+          await prefs.remove(k);
+        }
+      }
+    }catch(_){}
+  }
+}
+Future<Json?> knownCosmeticPayload(String id)async{
+  if(!_uuidPattern.hasMatch(id))return null;
+  if(_known.containsKey(id))return _known[id];
+  final active=cosmeticNativeActive.value;
+  if(active!=null&&cosmeticUuid(active['uuid'])==id)return active;
+  if(Platform.isAndroid){
+    try{final raw=await CosmeticApi.storage.read(key:'bc108_call_'+id);if(raw!=null)return cosmeticPayload(jsonDecode(raw));}catch(_){}
+  }
+  return null;
+}
+Future<bool> isKnownCosmeticId(String id)async{
+  if(!_uuidPattern.hasMatch(id))return false;
+  if(_known.containsKey(id)||_finished.contains(id)||_accepting.contains(id))return true;
+  try{final prefs=await SharedPreferences.getInstance();await prefs.reload();return prefs.containsKey('bc108_owned_'+id)||prefs.containsKey('bc108_cancel_'+id);}catch(_){return false;}
+}
+Future<Json?> resolveCosmeticEvent(dynamic e)async{
+  final payload=cosmeticEventPayload(e);
+  if(payload!=null)return payload;
+  return knownCosmeticPayload(cosmeticEventId(e));
+}
+@pragma('vm:entry-point')
+Future<void> cosmeticCallBackgroundEvent(CallEvent event)async{
+  if(!Platform.isAndroid)return;
+  final p=await resolveCosmeticEvent(event);if(p==null||!_keyValid(p))return;
+  final action=cosmeticEventName(event),id=text(p['uuid']);
+  if(!['accept','decline','end','timeout'].contains(action))return;
+  try{
+    if(await _cancelled(id))return;
+    if(action=='accept'){
+      await rememberCosmeticPayload(p);
+      final prefs=await SharedPreferences.getInstance();
+      await prefs.setString('bc108_pending_answer',id);
+      // Only an actual system answer sets this marker. Main engine performs
+      // the same idempotent action and starts the audio session.
+      await cosmeticNativeRequest(p,action:'accept');
+    }else{
+      await _markFinished(id);
+      await cosmeticNativeRequest(p,action:action);
+    }
+  }catch(_){}
+}
+Future<void> restoreCosmeticAccepted({bool otherCall=false})async{
+  try{
+    final prefs=await SharedPreferences.getInstance();await prefs.reload();
+    final pending=prefs.getString('bc108_pending_answer');
+    if(pending!=null){
+      final p=await knownCosmeticPayload(pending);
+      await prefs.remove('bc108_pending_answer');
+      if(p!=null&&!await _cancelled(pending)){
+        await handleCosmeticNativeEvent('accept',p,otherCall:otherCall);
+      }
+    }
+    // Use the raw map, not the plugin's typed activeCalls conversion: it
+    // omits isAccepted in some releases. Never answer a still-ringing call.
+    final raw=await const MethodChannel('flutter_callkit_incoming').invokeMethod<dynamic>('activeCalls');
+    if(raw is List)for(final item in raw){
+      if(item is! Map||(item['isAccepted']!=true&&item['accepted']!=true))continue;
+      final p=cosmeticPayload(item);if(p!=null)await handleCosmeticNativeEvent('accept',p,otherCall:otherCall);
+    }
+  }catch(_){}
 }
 Future<bool> _cancelled(String id)async{
   if(_finished.contains(id))return true;
@@ -124,6 +211,7 @@ Future<void> showCosmeticNativeIncoming(Json raw)async{
     catch(_){}
     final left=integer(p['expires_at'])-DateTime.now().millisecondsSinceEpoch~/1000;
     if(left<=0||await _cancelled(id))return;
+    await rememberCosmeticPayload(p);
     await FlutterCallkitIncoming.showCallkitIncoming(CallKitParams(
       id:id,nameCaller:text(p['nameCaller']),appName:'منصة بيتي',handle:'اتصال مجاني',type:0,
       duration:(left.clamp(1,60).toInt())*1000,textAccept:'رد',textDecline:'رفض',extra:p,
@@ -141,7 +229,7 @@ Future<void> showCosmeticNativeIncoming(Json raw)async{
 Future<void> handleCosmeticNativeEvent(String event,Json raw,{bool otherCall=false})async{
   final p=cosmeticPayload(raw);if(p==null||!_keyValid(p))return;
   final id=text(p['uuid']);
-  if(event=='incoming')return;
+  if(event=='incoming'){await rememberCosmeticPayload(p);return;}
   if(event=='accept'||event=='resume'){
     if(await _cancelled(id)){await closeCosmeticSystemCall(id);return;}
     if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id||!_accepting.add(id))return;
@@ -151,9 +239,10 @@ Future<void> handleCosmeticNativeEvent(String event,Json raw,{bool otherCall=fal
       if(await _cancelled(id)||result['state']!='accepted'||text(result['token']).isEmpty){
         await _markFinished(id);await closeCosmeticSystemCall(id);return;
       }
-      cosmeticNativeEnded.value=null;
+      await rememberCosmeticPayload(p);
+      cosmeticNativeEnded.value=null;cosmeticNativeMuted.value=false;_nativeMuteId=id;
       cosmeticNativeActive.value={...p,'initial':result};
-    }catch(_){await closeCosmeticSystemCall(id);}
+    }catch(_){try{await cosmeticNativeRequest(p,action:'end');}catch(_){}await _markFinished(id);await closeCosmeticSystemCall(id);}
     finally{_accepting.remove(id);}
     return;
   }
@@ -166,7 +255,7 @@ Future<void> handleCosmeticNativeEvent(String event,Json raw,{bool otherCall=fal
 Future<void> finishCosmeticNative(Json p)async{
   final id=text(p['uuid']);
   await _markFinished(id);
-  if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id)cosmeticNativeActive.value=null;
+  if(cosmeticUuid(cosmeticNativeActive.value?['uuid'])==id){cosmeticNativeActive.value=null;cosmeticNativeMuted.value=false;_nativeMuteId=null;}
   await closeCosmeticSystemCall(id);
 }
 Future<void> syncExistingCosmeticDevices()async{
@@ -176,3 +265,5 @@ Future<void> syncExistingCosmeticDevices()async{
     }catch(_){}
   }
 }
+
+void applyCosmeticSystemMute(String id,bool muted){if(_nativeMuteId==id)cosmeticNativeMuted.value=muted;}
