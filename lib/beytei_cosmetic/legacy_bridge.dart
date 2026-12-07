@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter/gestures.dart';
 import 'package:go_router/go_router.dart';
 import 'package:permission_handler/permission_handler.dart' show openAppSettings;
@@ -164,7 +166,7 @@ class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with Wi
       if(!mounted)return;
       final result=await api.sync(cartCount:cart.loaded?cart.count:null,event:!opened?'section_open':null);
       opened=true;
-      if(mounted&&result['notification_permitted']==true&&result['token_registered']!=true){
+      if(mounted&&(result['voip_registered']==false||(result['notification_permitted']==true&&result['token_registered']!=true))){
         _scheduleRegistrationRetry();
       }else if(result['token_registered']==true){
         registrationRetry?.cancel();retries=0;
@@ -200,7 +202,7 @@ class _NotificationPreferences extends StatefulWidget{
 }
 class _NotificationPreferencesState extends State<_NotificationPreferences>{
   bool? marketing;
-  bool busy=true,registered=false,serverError=false;
+  bool busy=true,registered=false,serverError=false,voipRegistered=false;bool? fullScreenAllowed;
   AuthorizationStatus? permission;
   @override void initState(){super.initState();unawaited(_load());}
   Future<void> _load({bool? consent,bool ask=false})async{
@@ -212,7 +214,8 @@ class _NotificationPreferencesState extends State<_NotificationPreferences>{
     }catch(_){}
     try{
       final r=await CosmeticApi.guest.sync(marketing:consent,cartCount:CosmeticCart.instance.loaded?CosmeticCart.instance.count:null);
-      if(mounted)setState((){marketing=r['marketing']==true;registered=r['token_registered']==true;serverError=false;});
+      if(mounted)setState((){marketing=r['marketing']==true;registered=r['token_registered']==true;voipRegistered=r['voip_registered']==true;serverError=false;});
+      if(!kIsWeb&&defaultTargetPlatform==TargetPlatform.android){try{final allowed=await FlutterCallkitIncoming.canUseFullScreenIntent();if(mounted)setState(()=>fullScreenAllowed=allowed==true);}catch(_){}}
     }catch(_){if(mounted)setState(()=>serverError=true);}
     finally{if(mounted)setState(()=>busy=false);}
   }
@@ -228,6 +231,8 @@ class _NotificationPreferencesState extends State<_NotificationPreferences>{
       if(denied)TextButton.icon(onPressed:()=>openAppSettings(),icon:const Icon(Icons.settings_outlined),label:const Text('فتح إعدادات الهاتف')),
       if(!allowed&&!denied)TextButton.icon(onPressed:busy?null:()=>_load(ask:true),icon:const Icon(Icons.notifications_active),label:const Text('السماح بالإشعارات')),
       if(serverError||allowed&&!registered)TextButton.icon(onPressed:busy?null:()=>_load(),icon:const Icon(Icons.refresh),label:const Text('إعادة المحاولة')),
+      if(!kIsWeb&&defaultTargetPlatform==TargetPlatform.iOS)ListTile(leading:Icon(Icons.phone_in_talk_outlined,color:voipRegistered?Colors.green:null),title:Text(voipRegistered?'جهازك مسجل للمكالمات':'جاري تهيئة استقبال المكالمات'),subtitle:const Text('الرنين والرد من شاشة القفل وفق إعدادات الهاتف.')),
+      if(!kIsWeb&&defaultTargetPlatform==TargetPlatform.android&&fullScreenAllowed==false)TextButton.icon(onPressed:()async{try{await FlutterCallkitIncoming.requestFullIntentPermission();}catch(_){}if(mounted)await _load();},icon:const Icon(Icons.phone_in_talk_outlined),label:const Text('السماح بشاشة الاتصال')),
       const Divider(),
       SwitchListTile(title:const Text('العروض والنصائح والتذكيرات'),subtitle:const Text('اختياري، يمكنك إيقافه في أي وقت.'),value:marketing??false,onChanged:busy||marketing==null?null:(v)=>_load(consent:v)),
     ])));
