@@ -31,7 +31,7 @@ class PolylineAnimator {
     if (points.isEmpty) return;
 
     // --- iOS ---
-    if (Platform.isIOS) {
+    if (mapController == null && onUpdateApple != null) {
       if (onUpdateApple == null) return;
       List<ap.LatLng> applePoints = points.map((e) => ap.LatLng(e.latitude, e.longitude)).toList();
       Set<ap.Polyline> polylines = {};
@@ -106,7 +106,7 @@ class PolylineAnimator {
     // -------------------------------------------------------------------------
     // 🍎 iOS Implementation (Apple Maps)
     // -------------------------------------------------------------------------
-    if (Platform.isIOS) {
+    if (mapController == null && onUpdateApple != null) {
       if (onUpdateApple == null) return;
       List<ap.LatLng> applePoints = points.map((e) => ap.LatLng(e.latitude, e.longitude)).toList();
 

@@ -13,11 +13,14 @@ class LocationSearchRepo {
   Future<dynamic> searchAddressByLocationName({
     required String text,
     required Position? position,
+    double? pickupLat, double? pickupLng,
   }) async {
     // تجهيز الرابط
     String url = '$_myServerBaseUrl/local-search?q=${Uri.encodeComponent(text)}';
-    if (position != null) {
-      url += '&lat=${position.latitude}&lng=${position.longitude}';
+    final lat = pickupLat ?? position?.latitude;
+    final lng = pickupLng ?? position?.longitude;
+    if (lat != null && lng != null) {
+      url += '&lat=$lat&lng=$lng';
     }
 
     print("🚀 [Repo] جاري البحث: $url");
@@ -29,13 +32,13 @@ class LocationSearchRepo {
           "Content-Type": "application/json",
           "Accept": "application/json",
         },
-      );
+      ).timeout(const Duration(seconds: 8));
 
       print("📡 [Repo] كود الاستجابة: ${response.statusCode}");
       print("📦 [Repo] البيانات الخام: ${response.body}");
 
       if (response.statusCode == 200) {
-        final decodedResponse = jsonDecode(response.body);
+        final decodedResponse = jsonDecode(utf8.decode(response.bodyBytes));
 
         // نقبل success أو إذا كانت البيانات موجودة مباشرة
         if (decodedResponse['status'] == 'success' || decodedResponse['data'] != null) {
@@ -49,7 +52,7 @@ class LocationSearchRepo {
       print("🔥 [Repo] خطأ في الاتصال: $e");
     }
 
-    return {'features': []};
+    throw StateError('Local search unavailable');
   }
 
   Future<String?> getActualAddress(double lat, double lng) async {
@@ -58,12 +61,13 @@ class LocationSearchRepo {
       final response = await http.get(
         Uri.parse(url),
         headers: {"Accept": "application/json"},
-      );
+      ).timeout(const Duration(seconds: 8));
 
       if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body);
+        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
         if (decoded['status'] == 'success') {
-          return decoded['data']['name'];
+          final data = decoded['data'];
+          return data['full_address'] ?? data['name'];
         }
       }
     } catch (e) {
@@ -81,7 +85,7 @@ class LocationSearchRepo {
       return {
         "id": place['id'].toString(),
         "place_name": place['place_name'],
-        "description": place['place_name'] + " - " + (place['neighborhood'] ?? ""),
+        "description": [place['place_name'], place['neighborhood'], place['city']].whereType<String>().where((s) => s.trim().isNotEmpty).toSet().join('، '),
         "center": [lng, lat],
         "geometry": {
           "coordinates": [lng, lat]

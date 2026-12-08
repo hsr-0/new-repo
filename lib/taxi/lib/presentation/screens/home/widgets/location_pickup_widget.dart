@@ -52,6 +52,14 @@ class _LocationPickUpHomeWidgetState extends State<LocationPickUpHomeWidget> {
             style: boldLarge.copyWith(fontSize: 17),
           ),
           spaceDown(Dimensions.space15),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.my_location),
+            title: Text(widget.controller.getSelectedLocationInfoAtIndex(0)?.getFullAddress(showFull: true) ?? 'حدد موقع الصعود'),
+            trailing: const Icon(Icons.chevron_left), onTap: () async {
+              final result = await Get.toNamed(RouteHelper.locationPickUpScreen, arguments: [0]);
+              if (mounted && result != null && widget.controller.selectedLocations.length > 1) {
+                widget.controller.getRideFare();
+              }
+            }),
           InkWell(
             onTap: () {
               widget.controller.updateIsServiceShake(false);

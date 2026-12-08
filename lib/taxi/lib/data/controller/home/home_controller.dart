@@ -110,15 +110,14 @@ class HomeController extends GetxController {
   }
 
   Future<void> fetchLocation() async {
-    bool hasPermission = await MyUtils.checkAppLocationPermission(onsuccess: () {
-      initialData();
-    });
-
-    if (hasPermission) {
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) return;
+      final permission = await Geolocator.checkPermission();
+      if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return;
       currentPosition = await appLocationController.getCurrentPosition();
       currentAddress = appLocationController.currentAddress;
 
-      if (selectedLocations.length != 2) {
+      if (selectedLocations.isEmpty) {
         SelectedLocationInfo location = SelectedLocationInfo(
           address: currentAddress,
           fullAddress: currentAddress,
@@ -133,6 +132,8 @@ class HomeController extends GetxController {
       }
 
       update();
+    } catch (e) {
+      debugPrint('Taxi pickup GPS unavailable: $e');
     }
   }
 
@@ -248,10 +249,10 @@ class HomeController extends GetxController {
       ResponseModel responseModel = await homeRepo.getRideFare(
         data: CreateRideRequestModel(
           serviceId: selectedService.id.toString(),
-          pickUpLocation: selectedLocations[0].city.toString(),
+          pickUpLocation: selectedLocations[0].fullAddress ?? '',
           pickUpLatitude: selectedLocations[0].latitude.toString(),
           pickUpLongitude: selectedLocations[0].longitude.toString(),
-          destinationLocation: selectedLocations[1].city.toString(),
+          destinationLocation: selectedLocations[1].fullAddress ?? '',
           destinationLatitude: selectedLocations[1].latitude.toString(),
           destinationLongitude: selectedLocations[1].longitude.toString(),
           isIntercity: '1',
@@ -334,21 +335,23 @@ class HomeController extends GetxController {
     }
   }
 
-  Future<void> fetchNearbyDrivers(double lat, double lng) async {
+  Future<List<dynamic>> fetchNearbyDrivers(double lat, double lng) async {
     try {
-      final String url = 'https://taxi.beytei.com/api/nearby-drivers?lat=$lat&lng=$lng';
-      final response = await http.get(Uri.parse(url));
-
+      final client = homeRepo.apiClient;
+      client.initToken();
+      final response = await http.get(Uri.parse('https://taxi.beytei.com/api/redis/nearby-drivers?lat=$lat&lng=$lng'),
+        headers: {'Accept': 'application/json', 'Authorization': '${client.tokenType} ${client.token}'}
+      ).timeout(const Duration(seconds: 8));
       if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        if (data['success'] == true) {
-          nearbyDrivers = data['data'];
+        final pins = jsonDecode(response.body)['data']?['drivers'];
+        if (pins is List) {
+          nearbyDrivers = pins;
           update();
+          return pins;
         }
       }
-    } catch (e) {
-      print("❌ خطأ في جلب السائقين القريبين: $e");
-    }
+    } catch (_) {}
+    return [];
   }
 
   SelectedLocationInfo? getSelectedLocationInfoAtIndex(int index) {
