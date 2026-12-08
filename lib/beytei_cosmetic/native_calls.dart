@@ -225,8 +225,8 @@ Future<void> showCosmeticNativeIncoming(Json raw)async{
     await rememberCosmeticPayload(p);
     await FlutterCallkitIncoming.showCallkitIncoming(CallKitParams(
       id:id,nameCaller:text(p['nameCaller']),appName:'منصة بيتي',handle:'اتصال مجاني',type:0,
-      duration:(left.clamp(1,60).toInt())*1000,textAccept:'رد',textDecline:'رفض',extra:p,
-      android:const AndroidParams(isCustomNotification:true,isShowLogo:true,ringtonePath:'system_ringtone_default',
+      duration:(left.clamp(1,60).toInt())*1000,
+      extra:p,      android:const AndroidParams(isCustomNotification:true,isShowLogo:true,ringtonePath:'system_ringtone_default',
         backgroundColor:'#0955fa',actionColor:'#4CAF50',incomingCallNotificationChannelName:'Incoming Call',
         isShowCallID:false,isShowFullLockedScreen:true,isImportant:true),
       ios:const IOSParams(iconName:'CallKitLogo',handleType:'generic',supportsVideo:false,maximumCallGroups:2,maximumCallsPerCallGroup:1,

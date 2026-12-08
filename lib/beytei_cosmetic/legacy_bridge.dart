@@ -41,12 +41,12 @@ Future<bool> addLegacyCosmeticProduct(BuildContext context, {
       throw CosmeticError('quantity','يمكن إضافة 50 قطعة من الاختيار و40 صنفاً للسلة.',422);
     }
     final opts = (p['attributes'] is List ? p['attributes'] as List : const [])
-      .whereType<Map>().map((a) => text(a['option'])).where((s) => s.isNotEmpty).toList();
+        .whereType<Map>().map((a) => text(a['option'])).where((s) => s.isNotEmpty).toList();
     final name = (parentName ?? text(p['name'])).trim();
     final title = [if(name.isNotEmpty) name, if(opts.isNotEmpty && (parentName != null || name.isEmpty)) opts.join(' / ')].join(' — ');
     final images = p['images'], single = p['image'];
     final image = single is Map ? text(single['src']) :
-      images is List && images.isNotEmpty && images.first is Map ? text((images.first as Map)['src']) : text(single);
+    images is List && images.isNotEmpty && images.first is Map ? text((images.first as Map)['src']) : text(single);
     cart.change({'id':id,'name':title.isEmpty?'منتج #$id':title,'price':price.round(),'image':image},quantity);
     if (integer(cart.items[id]?['qty']) != before + quantity) throw CosmeticError('cart','تعذرت الإضافة. حاول مجدداً.',409);
     FFAppState().update(() => FFAppState().cartCount = cart.count.toString());
@@ -123,6 +123,63 @@ void trackLegacyCosmeticProduct() {
   unawaited(CosmeticApi.guest.event('product_view').then<void>((_){}).catchError((_){}));
 }
 
+// Initialize the cosmetic marketing preference once after notification
+// permission is granted. A later explicit OFF is saved and never reset by
+// opening the section, resuming the app or refreshing the FCM token.
+const _legacyMarketingChoiceKey = 'bc108_guest_marketing_choice';
+Future<void> _legacyGuestSyncQueue = Future<void>.value();
+
+Future<Json> _syncLegacyCosmeticGuest({
+  bool? consent,
+  int? cartCount,
+  String? event,
+}) {
+  // Serialize entry sync and the preference switch so a late automatic
+  // registration cannot overwrite a more recent explicit user choice.
+  final next = _legacyGuestSyncQueue.then<Json>((_) async {
+    final api = CosmeticApi.guest;
+    bool? marketing;
+    if (consent != null) {
+      // Persist before the network request so a failed update can be retried.
+      await CosmeticApi.storage.write(
+        key: _legacyMarketingChoiceKey,
+        value: consent ? 'enabled' : 'disabled',
+      );
+      marketing = consent;
+    } else {
+      String? saved;
+      try {
+        saved = await CosmeticApi.storage.read(key: _legacyMarketingChoiceKey);
+      } catch (_) {
+        // Keep ordinary notification and VoIP registration independent of
+        // preference storage failures. Do not assume consent in this case.
+        return api.sync(cartCount: cartCount, event: event);
+      }
+      if (saved == 'enabled') {
+        marketing = true;
+      } else if (saved == 'disabled') {
+        marketing = false;
+      } else if (saved == null) {
+        try {
+          final settings = await FirebaseMessaging.instance.getNotificationSettings();
+          if (settings.authorizationStatus == AuthorizationStatus.authorized) {
+            await CosmeticApi.storage.write(
+              key: _legacyMarketingChoiceKey,
+              value: 'enabled',
+            );
+            marketing = true;
+          }
+        } catch (_) {
+          // Retry initialization on a later visit; keep existing server state.
+        }
+      }
+    }
+    return api.sync(marketing: marketing, cartCount: cartCount, event: event);
+  });
+  _legacyGuestSyncQueue = next.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+  return next;
+}
+
 class CosmeticLegacyServices extends StatefulWidget {
   final Widget child;
   const CosmeticLegacyServices({super.key, required this.child});
@@ -164,7 +221,7 @@ class _CosmeticLegacyServicesState extends State<CosmeticLegacyServices> with Wi
       }
       try{await cart.load();_cartChanged();}catch(_){}
       if(!mounted)return;
-      final result=await api.sync(cartCount:cart.loaded?cart.count:null,event:!opened?'section_open':null);
+      final result=await _syncLegacyCosmeticGuest(cartCount:cart.loaded?cart.count:null,event:!opened?'section_open':null);
       opened=true;
       if(mounted&&(result['voip_registered']==false||(result['notification_permitted']==true&&result['token_registered']!=true))){
         _scheduleRegistrationRetry();
@@ -186,9 +243,9 @@ class CosmeticHomeActions extends StatelessWidget{
     padding:const EdgeInsets.fromLTRB(12,0,12,8),
     child:Row(children:[
       Expanded(child:OutlinedButton.icon(
-        onPressed:()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>CosmeticChat(api:CosmeticApi.guest))),
-        icon:const Icon(Icons.chat_bubble_outline,size:18),
-        label:const Text('خبيرة العناية',maxLines:1,overflow:TextOverflow.ellipsis))),
+          onPressed:()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>CosmeticChat(api:CosmeticApi.guest))),
+          icon:const Icon(Icons.chat_bubble_outline,size:18),
+          label:const Text('خبيرة العناية',maxLines:1,overflow:TextOverflow.ellipsis))),
       const SizedBox(width:4),
       IconButton(tooltip:'طلباتي',onPressed:()=>context.pushNamed('MyOrdersPage'),icon:const Icon(Icons.receipt_long_outlined)),
       IconButton(tooltip:'الإشعارات',onPressed:()=>showModalBottomSheet<void>(context:context,builder:(_)=>rtl(const _NotificationPreferences())),icon:const Icon(Icons.notifications_outlined)),
@@ -213,7 +270,7 @@ class _NotificationPreferencesState extends State<_NotificationPreferences>{
       if(mounted)setState(()=>permission=p.authorizationStatus);
     }catch(_){}
     try{
-      final r=await CosmeticApi.guest.sync(marketing:consent,cartCount:CosmeticCart.instance.loaded?CosmeticCart.instance.count:null);
+      final r=await _syncLegacyCosmeticGuest(consent:consent,cartCount:CosmeticCart.instance.loaded?CosmeticCart.instance.count:null);
       if(mounted)setState((){marketing=r['marketing']==true;registered=r['token_registered']==true;voipRegistered=r['voip_registered']==true;serverError=false;});
       if(!kIsWeb&&defaultTargetPlatform==TargetPlatform.android){try{final allowed=await FlutterCallkitIncoming.canUseFullScreenIntent();if(mounted)setState(()=>fullScreenAllowed=allowed==true);}catch(_){}}
     }catch(_){if(mounted)setState(()=>serverError=true);}
@@ -225,8 +282,8 @@ class _NotificationPreferencesState extends State<_NotificationPreferences>{
     return SafeArea(child:Padding(padding:const EdgeInsets.all(16),child:Column(mainAxisSize:MainAxisSize.min,children:[
       const Text('إشعارات الكوزمتك',style:TextStyle(fontSize:20,fontWeight:FontWeight.bold)),
       ListTile(leading:Icon(allowed?Icons.notifications_active_outlined:Icons.notifications_outlined,color:allowed?Colors.green:null),
-        title:Text(allowed?'إشعارات الهاتف مفعّلة':denied?'إشعارات الهاتف غير مسموحة':'إشعارات الطلب والمحادثة'),
-        subtitle:Text(allowed?(registered?'جهازك مسجل لاستقبال التنبيهات':serverError?'نعيد محاولة الاتصال بالخدمة.':'جاري تسجيل الجهاز تلقائياً'):'تعمل التنبيهات تلقائياً بعد السماح بها من الهاتف.')),
+          title:Text(allowed?'إشعارات الهاتف مفعّلة':denied?'إشعارات الهاتف غير مسموحة':'إشعارات الطلب والمحادثة'),
+          subtitle:Text(allowed?(registered?'جهازك مسجل لاستقبال التنبيهات':serverError?'نعيد محاولة الاتصال بالخدمة.':'جاري تسجيل الجهاز تلقائياً'):'تعمل التنبيهات تلقائياً بعد السماح بها من الهاتف.')),
       if(busy)const LinearProgressIndicator(),
       if(denied)TextButton.icon(onPressed:()=>openAppSettings(),icon:const Icon(Icons.settings_outlined),label:const Text('فتح إعدادات الهاتف')),
       if(!allowed&&!denied)TextButton.icon(onPressed:busy?null:()=>_load(ask:true),icon:const Icon(Icons.notifications_active),label:const Text('السماح بالإشعارات')),
@@ -234,7 +291,7 @@ class _NotificationPreferencesState extends State<_NotificationPreferences>{
       if(!kIsWeb&&defaultTargetPlatform==TargetPlatform.iOS)ListTile(leading:Icon(Icons.phone_in_talk_outlined,color:voipRegistered?Colors.green:null),title:Text(voipRegistered?'جهازك مسجل للمكالمات':'جاري تهيئة استقبال المكالمات'),subtitle:const Text('الرنين والرد من شاشة القفل وفق إعدادات الهاتف.')),
       if(!kIsWeb&&defaultTargetPlatform==TargetPlatform.android&&fullScreenAllowed==false)TextButton.icon(onPressed:()async{try{await FlutterCallkitIncoming.requestFullIntentPermission();}catch(_){}if(mounted)await _load();},icon:const Icon(Icons.phone_in_talk_outlined),label:const Text('السماح بشاشة الاتصال')),
       const Divider(),
-      SwitchListTile(title:const Text('العروض والنصائح والتذكيرات'),subtitle:const Text('اختياري، يمكنك إيقافه في أي وقت.'),value:marketing??false,onChanged:busy||marketing==null?null:(v)=>_load(consent:v)),
+      SwitchListTile(title:const Text('العروض والنصائح والتذكيرات'),subtitle:const Text('تُفعّل تلقائياً بعد السماح بإشعارات الهاتف، ويمكنك إيقافها في أي وقت.'),value:marketing??false,onChanged:busy||marketing==null?null:(v)=>_load(consent:v)),
     ])));
   }
 }
@@ -265,9 +322,9 @@ class _CosmeticManagerAccessState extends State<CosmeticManagerAccess>{
   void _cancel(PointerCancelEvent e){if(pointer==e.pointer){hold?.cancel();pointer=null;}}
   @override void dispose(){hold?.cancel();super.dispose();}
   @override Widget build(BuildContext context)=>Semantics(
-    button:true,label:'إدارة الكوزمتك',onTap:()=>_open(deliberate:false),
-    child:Listener(behavior:HitTestBehavior.opaque,onPointerDown:_down,onPointerMove:_move,onPointerUp:_up,onPointerCancel:_cancel,
-      child:const SizedBox(width:48,height:48,child:Icon(Icons.admin_panel_settings_outlined))));
+      button:true,label:'إدارة الكوزمتك',onTap:()=>_open(deliberate:false),
+      child:Listener(behavior:HitTestBehavior.opaque,onPointerDown:_down,onPointerMove:_move,onPointerUp:_up,onPointerCancel:_cancel,
+          child:const SizedBox(width:48,height:48,child:Icon(Icons.admin_panel_settings_outlined))));
 }
 
 class LegacyCosmeticCartPane extends StatefulWidget{
@@ -292,7 +349,7 @@ class _LegacyCosmeticCartPaneState extends State<LegacyCosmeticCartPane>{
 class LegacyCosmeticCartScreen extends StatelessWidget{
   const LegacyCosmeticCartScreen({super.key});
   @override Widget build(BuildContext context)=>rtl(Scaffold(appBar:AppBar(title:const Text('سلة التسوق')),
-    body:LegacyCosmeticCartPane(onOrdered:(){if(context.mounted)context.pushReplacementNamed('MyOrdersPage');})));
+      body:LegacyCosmeticCartPane(onOrdered:(){if(context.mounted)context.pushReplacementNamed('MyOrdersPage');})));
 }
 class LegacyCosmeticOrdersScreen extends StatelessWidget{
   const LegacyCosmeticOrdersScreen({super.key});
