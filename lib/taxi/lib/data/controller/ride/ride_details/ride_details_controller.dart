@@ -57,13 +57,13 @@ class RideDetailsController extends GetxController {
     // تشغيل المؤقت كل 10 ثواني (يمكنك تقليلها إلى 5 ثواني إذا أردت استجابة أسرع)
     _fallbackTimer = Timer.periodic(const Duration(seconds: 10), (timer) async {
       // إذا اكتملت الرحلة أو تم إلغاؤها، نوقف المؤقت لكي لا نضغط على السيرفر
-      if (ride.status == "3" || ride.status == "4" || ride.status == "9") {
+      if (ride.status == "1" || ride.status == "4" || ride.status == "9") {
         stopPollingFallback();
         return;
       }
 
       // تحديث بيانات الرحلة وقائمة السائقين بصمت (بدون إظهار دائرة التحميل)
-      await getRideBidList(id);
+      if (ride.status == "0") await getRideBidList(id);
       await getRideDetails(id, shouldLoading: false);
     });
   }
@@ -160,16 +160,22 @@ class RideDetailsController extends GetxController {
 
         update();
         // 🔥 التعديل: تمرير البيانات فقط، و PolyLineMapScreen هو من يرسم
+        mapController.selectRide(id);
+        final serviceName = ride.service?.name ?? '';
+        mapController.activeServiceId = RegExp('تكتك|تك تك|tuk[ -]?tuk', caseSensitive: false).hasMatch(serviceName) ? 2 : 1;
         mapController.updateRideLocations(
           pickup: pickupLatLng,
           destination: destinationLatLng,
           isRunning: ride.status == "3",
         );
-        (
-          pickup: pickupLatLng,
-          destination: destinationLatLng,
-          isRunning: ride.status == "3",
-        );
+        if (ride.status == '2' || ride.status == '3') {
+          final raw = responseModel.responseJson['data']?['ride']?['driver'];
+          if (raw is Map) {
+            final lat = double.tryParse(raw['current_lat'].toString());
+            final lng = double.tryParse(raw['current_lot'].toString());
+            if (lat != null && lng != null) mapController.updateDriverLocation(latLng: LatLng(lat, lng), isRunning: ride.status == '3');
+          }
+        }
       } else {
         if (shouldLoading) Get.back();
       }

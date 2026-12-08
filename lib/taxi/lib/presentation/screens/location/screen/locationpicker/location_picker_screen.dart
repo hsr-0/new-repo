@@ -1,6 +1,7 @@
+import 'nearby_taxi_pins.dart';
 import 'dart:async';
 import 'dart:convert'; // ✅ ضروري لتحويل JSON
-import 'dart:io';
+
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,8 +9,8 @@ import 'package:http/http.dart' as http; // ✅ ضروري لطلبات الشب
 
 // مكتبات الخرائط
 import 'package:maplibre_gl/maplibre_gl.dart' as ml;
-import 'package:apple_maps_flutter/apple_maps_flutter.dart' as ap;
-import 'package:geolocator/geolocator.dart' as geo;
+
+
 import 'package:latlong2/latlong.dart' as ll;
 
 import 'package:get/get.dart';
@@ -31,6 +32,7 @@ import '../../../../../core/utils/my_color.dart';
 import '../../../../../core/utils/my_strings.dart';
 import '../../../../../data/controller/location/select_location_controller.dart';
 import '../../../../../data/repo/location/location_search_repo.dart';
+import '../../../../../data/model/location/selected_location_info.dart';
 
 class LocationPickerScreen extends StatefulWidget {
   final int pickupLocationForIndex;
@@ -42,15 +44,10 @@ class LocationPickerScreen extends StatefulWidget {
 
 class _LocationPickerScreenState extends State<LocationPickerScreen> with TickerProviderStateMixin {
   ml.MapLibreMapController? mapLibreController;
-  ap.AppleMapController? appleController;
-  Set<ap.Annotation> appleAnnotations = {};
-
+  final _vehicles = NearbyTaxiPins();
   bool isMapReady = false;
   bool _markersUpdated = false;
   bool isFetchingCoords = false;
-
-  ap.BitmapDescriptor? pickUpIconApple;
-  ap.BitmapDescriptor? destinationIconApple;
 
   ml.Symbol? pickupSymbol;
   ml.Symbol? destSymbol;
@@ -71,14 +68,14 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
     final c = Get.find<SelectLocationController>();
     if (c.pickupLatlong.latitude != 0) return c.pickupLatlong.latitude;
     if (c.selectedLatitude != 0) return c.selectedLatitude;
-    return 33.3152;
+    return c.homeController.getSelectedLocationInfoAtIndex(0)?.latitude ?? 33.3152;
   }
 
   double get startLng {
     final c = Get.find<SelectLocationController>();
     if (c.pickupLatlong.longitude != 0) return c.pickupLatlong.longitude;
     if (c.selectedLongitude != 0) return c.selectedLongitude;
-    return 44.3661;
+    return c.homeController.getSelectedLocationInfoAtIndex(0)?.longitude ?? 44.3661;
   }
 
   @override
@@ -97,31 +94,24 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
         setState(() => _secondContainerHeight = box.size.height);
       }
 
-      await _loadMarkerImagesIOS();
-      if (mounted) {
-        Get.find<SelectLocationController>().initialize();
-        _getCurrentLocation();
+      final controller = Get.find<SelectLocationController>();
+      controller.initialize();
+      controller.changeIndex(index);
+      if (index == 0) {
+        final result = await Get.toNamed(RouteHelper.editLocationPickUpScreen, arguments: 0);
+        if (mounted && result == true) _refreshMapAfterEdit(0);
       }
     });
   }
 
   @override
   void dispose() {
+    _vehicles.dispose();
     destinationFocusNode.dispose();
     if (mapLibreController != null) {
       mapLibreController!.onSymbolTapped.remove(_onSymbolTapped);
     }
-    if (Platform.isIOS && appleController != null) appleController = null;
-    if (!Platform.isIOS && mapLibreController != null) mapLibreController = null;
     super.dispose();
-  }
-
-  Future<void> _loadMarkerImagesIOS() async {
-    if (Platform.isIOS) {
-      pickUpIconApple = await ap.BitmapDescriptor.fromAssetImage(const ImageConfiguration(size: Size(35, 35)), MyIcons.mapMarkerPickUpIcon);
-      destinationIconApple = await ap.BitmapDescriptor.fromAssetImage(const ImageConfiguration(size: Size(35, 35)), MyIcons.mapMarkerIcon);
-      if (mounted) setState(() {});
-    }
   }
 
   Future<Uint8List> getBytesFromAsset(String path, int width) async {
@@ -132,29 +122,22 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
   }
 
   Future<void> _getCurrentLocation() async {
-    geo.LocationPermission permission = await geo.Geolocator.checkPermission();
-    if (permission == geo.LocationPermission.denied) {
-      permission = await geo.Geolocator.requestPermission();
-    }
-
-    if (permission == geo.LocationPermission.whileInUse || permission == geo.LocationPermission.always) {
-      geo.Position position = await geo.Geolocator.getCurrentPosition(desiredAccuracy: geo.LocationAccuracy.high);
-      _moveCameraTo(position.latitude, position.longitude);
-
-      final controller = Get.find<SelectLocationController>();
-      if (controller.selectedLocationIndex == 0 && controller.pickUpController.text.isEmpty) {
-        controller.selectedLatitude = position.latitude;
-        controller.selectedLongitude = position.longitude;
-        controller.openMap(position.latitude, position.longitude, isMapDrag: false);
-      }
+    if (isFetchingCoords) return;
+    setState(() => isFetchingCoords = true);
+    final controller = Get.find<SelectLocationController>();
+    try {
+      final pos = await controller.requestPickupPosition();
+      if (pos == null || !mounted) return;
+      await controller.openMap(pos.latitude, pos.longitude, targetIndex: 0);
+      _refreshMapAfterEdit(0);
+    } finally {
+      if (mounted) setState(() => isFetchingCoords = false);
     }
   }
 
   void _moveCameraTo(double lat, double lng) {
     Get.find<SelectLocationController>().pauseCameraIdle();
-    if (Platform.isIOS && appleController != null) {
-      appleController!.animateCamera(ap.CameraUpdate.newLatLngZoom(ap.LatLng(lat, lng), 17.5));
-    } else if (!Platform.isIOS && mapLibreController != null) {
+    if (mapLibreController != null) {
       mapLibreController!.animateCamera(ml.CameraUpdate.newLatLngZoom(ml.LatLng(lat, lng), 17.5));
     }
   }
@@ -168,7 +151,6 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
       _moveCameraTo(controller.destinationLatlong.latitude, controller.destinationLatlong.longitude);
     }
     _markersUpdated = false;
-    _updateStaticMarkers(controller);
     controller.update();
   }
 
@@ -186,38 +168,10 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
   Future<void> _updateStaticMarkers(SelectLocationController controller) async {
     if (!isMapReady || !mounted) return;
 
-    if (Platform.isIOS && appleController != null) {
-      Set<ap.Annotation> annotations = {};
-      if (controller.pickupLatlong.latitude != 0) {
-        annotations.add(ap.Annotation(
-          annotationId: ap.AnnotationId('pickup'),
-          position: ap.LatLng(controller.pickupLatlong.latitude, controller.pickupLatlong.longitude),
-          icon: pickUpIconApple ?? ap.BitmapDescriptor.defaultAnnotation,
-          onTap: () async {
-            if (!mounted) return;
-            final result = await Get.toNamed(RouteHelper.editLocationPickUpScreen, arguments: 0);
-            if (result != null && mounted) _refreshMapAfterEdit(0);
-          },
-        ));
-      }
-      if (controller.destinationLatlong.latitude != 0) {
-        annotations.add(ap.Annotation(
-          annotationId: ap.AnnotationId('destination'),
-          position: ap.LatLng(controller.destinationLatlong.latitude, controller.destinationLatlong.longitude),
-          icon: destinationIconApple ?? ap.BitmapDescriptor.defaultAnnotation,
-          onTap: () async {
-            if (!mounted) return;
-            final result = await Get.toNamed(RouteHelper.editLocationPickUpScreen, arguments: 1);
-            if (result != null && mounted) _refreshMapAfterEdit(1);
-          },
-        ));
-      }
-      if (mounted && (appleAnnotations.length != annotations.length || !_annotationsAreEqual(appleAnnotations, annotations))) {
-        setState(() => appleAnnotations = annotations);
-      }
-    } else if (!Platform.isIOS && mapLibreController != null) {
+    if (mapLibreController != null) {
       try {
-        await mapLibreController!.clearSymbols();
+        if (pickupSymbol != null) await mapLibreController!.removeSymbol(pickupSymbol!);
+        if (destSymbol != null) await mapLibreController!.removeSymbol(destSymbol!);
         pickupSymbol = null;
         destSymbol = null;
         if (controller.pickupLatlong.latitude != 0) {
@@ -236,20 +190,6 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
         print('❌ MapLibre Marker Error: $e');
       }
     }
-  }
-
-  bool _annotationsAreEqual(Set<ap.Annotation> set1, Set<ap.Annotation> set2) {
-    if (set1.length != set2.length) return false;
-    for (var annotation in set1) {
-      bool found = false;
-      for (var other in set2) {
-        if (annotation.annotationId.value == other.annotationId.value && annotation.position.latitude == other.position.latitude && annotation.position.longitude == other.position.longitude) {
-          found = true; break;
-        }
-      }
-      if (!found) return false;
-    }
-    return true;
   }
 
   Widget _buildModernShimmerLoader() {
@@ -306,7 +246,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
               children: [
                 SizedBox(
                   height: context.height - (_secondContainerHeight ?? 0) + 20,
-                  child: Platform.isIOS ? _buildAppleMap(controller) : _buildFreeMap(controller),
+                  child: _buildFreeMap(controller),
                 ),
 
                 if (isFetchingCoords)
@@ -351,7 +291,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
                       child: IconButton(
                         style: IconButton.styleFrom(backgroundColor: MyColor.colorWhite, elevation: 2),
                         color: MyColor.colorBlack,
-                        onPressed: () => Get.back(result: true),
+                        onPressed: () => Get.back(),
                         icon: const Icon(Icons.arrow_back_ios_new_rounded),
                       ),
                     ),
@@ -380,7 +320,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
     _isFetchingPlaces = true;
     try {
       final response = await http.get(Uri.parse('https://taxi.beytei.com/api/custom-places'));
-      if (response.statusCode == 20) {
+      if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         _cachedCustomPlaces = data; // ✅ حفظ البيانات في الذاكرة للاستخدام المستقبلي
 
@@ -438,7 +378,8 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
     return Stack(
       children: [
         ml.MapLibreMap(
-          styleString: 'https://tiles.openfreemap.org/styles/liberty',
+          styleString: 'https://tiles.openfreemap.org/styles/bright',
+          trackCameraPosition: true,
           initialCameraPosition: ml.CameraPosition(target: ml.LatLng(startLat, startLng), zoom: 17.5),
           onMapCreated: (c) {
             mapLibreController = c;
@@ -447,61 +388,32 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
           },
           // ❌ تم إزالة onCameraMove و onCameraIdle لحماية الأجهزة الضعيفة
           onStyleLoadedCallback: () async {
-            isMapReady = true;
+
             if (!mounted) return;
             try {
               final Uint8List pickupData = await getBytesFromAsset(MyIcons.mapMarkerPickUpIcon, 120);
               await mapLibreController!.addImage("pickup_icon", pickupData);
               final Uint8List destData = await getBytesFromAsset(MyIcons.mapMarkerIcon, 120);
               await mapLibreController!.addImage("dest_icon", destData);
-              final Uint8List carData = await getBytesFromAsset('assets/images/car.png', 100);
-              await mapLibreController!.addImage("car_icon", carData);
-              final Uint8List tuktukData = await getBytesFromAsset('assets/images/tuktuk.png', 100);
-              await mapLibreController!.addImage("tuktuk_icon", tuktukData);
             } catch(e) {
               print('❌ Image Load Error: $e');
             }
             if (mounted) {
+              isMapReady = true;
+              _markersUpdated = true;
               _updateStaticMarkers(controller);
               _loadAndDrawCustomPlaces(mapLibreController!);
+              _vehicles.start(mapLibreController!, ml.LatLng(startLat, startLng));
             }
           },
-          myLocationEnabled: true,
+          myLocationEnabled: false,
           myLocationRenderMode: ml.MyLocationRenderMode.normal,
           compassEnabled: false,
         ),
 
-        // ✅ الدبوس الثابت في المنتصف (لا يستهلك موارد لأنه IgnorePointer)
-        IgnorePointer(
-          ignoring: true,
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 40),
-              child: CustomSvgPicture(
-                image: MyIcons.mapMarkerIcon,
-                color: MyColor.primaryColor,
-                height: 45,
-              ),
-            ),
-          ),
-        ),
       ],
     );
   }
-  Widget _buildAppleMap(SelectLocationController controller) {
-    return ap.AppleMap(
-      initialCameraPosition: ap.CameraPosition(target: ap.LatLng(startLat, startLng), zoom: 17.5),
-      onMapCreated: (c) {
-        appleController = c;
-        controller.setAppleController(c);
-        isMapReady = true;
-      },
-      annotations: appleAnnotations,
-      myLocationEnabled: true,
-      myLocationButtonEnabled: false,
-    );
-  }
-
   Widget buildConfirmDestination(SelectLocationController controller) {
     return AnimatedContainer(
       key: _secondContainerKey,
@@ -542,9 +454,11 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
                             LabelText(text: MyStrings.pickUpLocation),
                             const SizedBox(height: Dimensions.space5),
                             GestureDetector(
-                              onTap: () {
-                                controller.changeIndex(1);
-                                FocusScope.of(context).requestFocus(destinationFocusNode);
+                              onTap: () async {
+                                FocusScope.of(context).unfocus();
+                                controller.changeIndex(0);
+                                final result = await Get.toNamed(RouteHelper.editLocationPickUpScreen, arguments: 0);
+                                if (result == true && mounted) _refreshMapAfterEdit(0);
                               },
                               child: AbsorbPointer(
                                 child: LocationPickTextField(
@@ -574,6 +488,8 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
                               ),
                             ),
                             const SizedBox(height: Dimensions.space15),
+                            TextButton.icon(onPressed: _getCurrentLocation, icon: const Icon(Icons.my_location),
+                              label: const Text('تعال إلى موقعي الحالي')),
                             LabelText(text: MyStrings.destination),
                             const SizedBox(height: Dimensions.space5),
                             LocationPickTextField(
@@ -590,6 +506,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
                                 }
                               },
                               onChanged: (text) {
+                                controller.destinationEdited();
                                 if (isFirstTime == true) {
                                   isFirstTime = false;
                                   if (mounted) setState(() {});
@@ -652,6 +569,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
                 ),
                 const SizedBox(height: Dimensions.space15),
 
+                if (controller.searchMessage.isNotEmpty) Text(controller.searchMessage),
                 controller.isSearched && controller.allPredictions.isEmpty
                     ? _buildModernShimmerLoader()
                     : controller.allPredictions.isNotEmpty
@@ -690,7 +608,8 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
                                 controller.update();
                                 controller.selectedLatitude = latLng.latitude;
                                 controller.selectedLongitude = latLng.longitude;
-                                controller.openMap(latLng.latitude, latLng.longitude, isMapDrag: false);
+                                await controller.openMap(latLng.latitude, latLng.longitude, targetIndex: 1, label: item.description);
+                                _refreshMapAfterEdit(1);
                               }
                               if (mounted) setState(() { isFetchingCoords = false; });
                             },
@@ -733,36 +652,18 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
                       return;
                     }
 
-                    // 🔥 الحل الجذري والآمن: قراءة إحداثيات الدبوس لحظة الضغط فقط
-                    if (!Platform.isIOS && mapLibreController != null) {
-                      setState(() { isFetchingCoords = true; });
-                      try {
-                        // قراءة موقع الكاميرا (منتصف الشاشة) بدقة 100%
-                        final cameraPosition = await mapLibreController!.queryCameraPosition();
-                        if (cameraPosition != null) {
-                          final lat = cameraPosition.target.latitude;
-                          final lng = cameraPosition.target.longitude;
-
-                          controller.selectedLatitude = lat;
-                          controller.selectedLongitude = lng;
-
-                          // 🔴 التعديل الحاسم 1: إضافة await للانتظار حتى ينتهي الـ Controller من جلب العنوان وتحديث الـ destinationLatlong
-                          await controller.openMap(lat, lng, isMapDrag: true);
-
-                          // 🔴 التعديل الحاسم 2: إجبار الـ GetX على تحديث البيانات لضمان انتقالها للشاشة السابقة
-                          controller.update();
-                        }
-                      } catch (e) {
-                        print('❌ Error querying camera position: $e');
-                      }
-                      if (mounted) setState(() { isFetchingCoords = false; });
-                    }
-
-                    if (controller.destinationLatlong.latitude == 0 && controller.selectedLocationIndex == 1) {
-                      Get.snackbar("تنبيه", "يرجى تحديد وجهة التوصيل أولاً", backgroundColor: Colors.orange.withOpacity(0.9), colorText: Colors.white, snackPosition: SnackPosition.TOP);
+                    if (controller.pickupLatlong.latitude == 0 || controller.destinationLatlong.latitude == 0) {
+                      Get.snackbar('الموقع', 'حدد موقع الصعود والوجهة أولاً');
                       return;
                     }
-                    Get.back(result: 'true');
+                    final home = controller.homeController;
+                    for (final i in [0, 1]) {
+                      final point = i == 0 ? controller.pickupLatlong : controller.destinationLatlong;
+                      final label = i == 0 ? controller.pickUpController.text : controller.destinationController.text;
+                      await home.addLocationAtIndex(SelectedLocationInfo(latitude: point.latitude, longitude: point.longitude,
+                        address: label, fullAddress: label), i);
+                    }
+                    if (mounted) Get.back(result: 'true');
                   },
                   isOutlined: false,
                 )

@@ -70,22 +70,23 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
   }
 
   void startLiveTracking(String rideId) {
+    if (_currentRideId == rideId) return;
+    if (_currentRideId != null) stopLiveTracking(_currentRideId!);
     _currentRideId = rideId;
-    if (_currentRideId != null) {
-      pusher.unsubscribe(channelName: 'ride.$rideId');
-    }
+    
     print("🎧 [TRACKING] بدء الاستماع لموقع السائق للرحلة: $rideId");
 
     pusher.subscribe(
       channelName: 'ride.$rideId',
       onEvent: (PusherEvent event) {
         try {
+          if (_currentRideId != rideId) return;
           final eventData = event.data;
           if (eventData == null || eventData.isEmpty) return;
 
           final data = jsonDecode(eventData);
-          double newLat = (data['latitude'] is num) ? (data['latitude'] as num).toDouble() : 0.0;
-          double newLng = (data['longitude'] is num) ? (data['longitude'] as num).toDouble() : 0.0;
+          final newLat = double.tryParse(data['latitude'].toString()) ?? 0.0;
+          final newLng = double.tryParse(data['longitude'].toString()) ?? 0.0;
 
           if (newLat != 0.0 && newLng != 0.0) {
             print("🚗 [LIVE UPDATE] موقع جديد: $newLat, $newLng");
@@ -132,7 +133,7 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
   void setMapLibreController(ml.MapLibreMapController controller) {
     mapLibreController = controller;
     isMapReady = true;
-    loadVehicleImagesToMap();
+
     // ❌ تم إزالة _checkInitialData() لمنع التضارب مع PolyLineMapScreen
   }
 
@@ -150,24 +151,44 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
     required LatLng destination,
     bool isRunning = false,
   }) {
+    final changed = pickupLatLng != pickup || destinationLatLng != destination || _running != isRunning;
+    _running = isRunning;
     pickupLatLng = pickup;
     destinationLatLng = destination;
     update();
-    getRouteFromOSRM();
+    if (changed || polylineCoordinates.isEmpty) getRouteFromOSRM();
   }
 
   // 🔥 جلب المسار من OSRM وتخزينه في polylineCoordinates (بدون رسم)
+  bool _running = false;
+  int _routeGeneration = 0;
+  DateTime? _lastDriverRoute;
+  String? displayedRide;
+
+  void selectRide(String id) {
+    if (displayedRide == id) return;
+    displayedRide = id;
+    driverLatLng = const LatLng(0, 0);
+    polylineCoordinates = [];
+    _lastDriverRoute = null;
+    ++_routeGeneration;
+  }
+
   Future<void> getRouteFromOSRM() async {
     if (pickupLatLng.latitude == 0 || destinationLatLng.latitude == 0) return;
+    final generation = ++_routeGeneration;
+    final hasDriver = driverLatLng.latitude != 0;
+    final start = hasDriver ? driverLatLng : pickupLatLng;
+    final end = hasDriver && !_running ? pickupLatLng : destinationLatLng;
     try {
       final String url = 'https://router.project-osrm.org/route/v1/driving/'
-          '${pickupLatLng.longitude},${pickupLatLng.latitude};'
-          '${destinationLatLng.longitude},${destinationLatLng.latitude}'
+          '${start.longitude},${start.latitude};'
+          '${end.longitude},${end.latitude}'
           '?overview=full&geometries=geojson';
 
       final response = await http.get(Uri.parse(url));
 
-      if (response.statusCode == 200) {
+      if (generation == _routeGeneration && response.statusCode == 200) {
         final data = json.decode(response.body);
         if (data['routes'] != null && data['routes'].isNotEmpty) {
           final List coords = data['routes'][0]['geometry']['coordinates'];
@@ -183,69 +204,16 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
   }
 
   void updateDriverLocation({required LatLng latLng, required bool isRunning}) {
-    if (!isMapReady) return;
-
-    if (driverLatLng.latitude == 0) {
-      driverLatLng = latLng;
-      _updateDriverMarkerUnified(latLng, 0.0);
-    } else {
-      _animateMarkerUnified(latLng);
+    if (!latLng.latitude.isFinite || !latLng.longitude.isFinite || latLng.latitude == 0 || latLng.longitude == 0) return;
+    if (latLng == driverLatLng) return;
+    if (driverLatLng.latitude != 0) {
+      driverRotation = _getRotation(driverLatLng.latitude, driverLatLng.longitude, latLng.latitude, latLng.longitude);
     }
-    getCurrentDriverAddress();
-  }
-
-  void _animateMarkerUnified(LatLng newPosition) {
-    final oldPosition = driverLatLng;
-    _animationController.stop();
-    _animationController.reset();
-    _animationController.clearListeners();
-
-    final latTween = Tween<double>(begin: oldPosition.latitude, end: newPosition.latitude);
-    final lngTween = Tween<double>(begin: oldPosition.longitude, end: newPosition.longitude);
-    final endRotation = _getRotation(oldPosition.latitude, oldPosition.longitude, newPosition.latitude, newPosition.longitude);
-
-    _animationController.addListener(() {
-      final t = _animationController.value;
-      driverLatLng = LatLng(latTween.transform(t), lngTween.transform(t));
-      driverRotation = endRotation;
-      _updateDriverMarkerUnified(driverLatLng, endRotation);
-    });
-
-    _animationController.forward();
-  }
-
-  Future<void> _updateDriverMarkerUnified(LatLng position, double rotation) async {
-    String iconName = (activeServiceId == 1) ? 'car_icon' : 'tuktuk_icon';
-    String assetPath = (activeServiceId == 1) ? 'assets/images/car.png' : 'assets/images/tuktuk.png';
-
-    if (Platform.isIOS && appleController != null) {
-      appleAnnotations.removeWhere((a) => a.annotationId.value == 'driver');
-
-      final driverIcon = await ap.BitmapDescriptor.fromAssetImage(
-          const ImageConfiguration(size: Size(35, 35)), assetPath);
-
-      appleAnnotations.add(ap.Annotation(
-          annotationId:  ap.AnnotationId('driver'),
-          position: ap.LatLng(position.latitude, position.longitude),
-          icon: driverIcon));
-
-    } else if (!Platform.isIOS && mapLibreController != null) {
-      if (driverSymbol == null) {
-        driverSymbol = await mapLibreController!.addSymbol(ml.SymbolOptions(
-          geometry: ml.LatLng(position.latitude, position.longitude),
-          iconImage: iconName,
-          iconSize: 0.15,
-          iconRotate: rotation,
-        ));
-      } else {
-        await mapLibreController!.updateSymbol(
-            driverSymbol!,
-            ml.SymbolOptions(
-              geometry: ml.LatLng(position.latitude, position.longitude),
-              iconRotate: rotation,
-              iconImage: iconName,
-            ));
-      }
+    driverLatLng = latLng;
+    final now = DateTime.now();
+    if (_lastDriverRoute == null || now.difference(_lastDriverRoute!).inSeconds >= 15) {
+      _lastDriverRoute = now;
+      getRouteFromOSRM();
     }
     update();
   }
@@ -320,7 +288,7 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
         ap.LatLngBounds(southwest: ap.LatLng(minLat, minLng), northeast: ap.LatLng(maxLat, maxLng)),
         50.0,
       ));
-    } else if (!Platform.isIOS && mapLibreController != null) {
+    } else if (mapLibreController != null) {
       mapLibreController!.animateCamera(
           ml.CameraUpdate.newLatLngBounds(
             ml.LatLngBounds(southwest: ml.LatLng(minLat, minLng), northeast: ml.LatLng(maxLat, maxLng)),

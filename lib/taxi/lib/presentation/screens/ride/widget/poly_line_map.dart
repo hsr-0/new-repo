@@ -1,12 +1,10 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 import 'package:maplibre_gl/maplibre_gl.dart' as ml;
-import 'package:apple_maps_flutter/apple_maps_flutter.dart' as ap;
 
 import '../../../../core/utils/my_color.dart';
 import '../../../../core/utils/my_icons.dart';
@@ -27,30 +25,11 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
   ml.Symbol? _pickupMarker;
   ml.Symbol? _destMarker;
 
-  ap.AppleMapController? appleController;
-  Set<ap.Annotation> appleAnnotations = {};
-  Set<ap.Polyline> applePolylines = {};
-
-  ap.BitmapDescriptor? pickupIconApple;
-  ap.BitmapDescriptor? destIconApple;
-
-  bool isMapReady = false;
-
-  @override
-  void initState() {
-    super.initState();
-    if (Platform.isIOS) {
-      _loadAppleIcons();
-    }
-  }
-
-  Future<void> _loadAppleIcons() async {
-    pickupIconApple = await ap.BitmapDescriptor.fromAssetImage(
-        const ImageConfiguration(size: Size(30, 30)), MyIcons.mapMarkerPickUpIcon);
-    destIconApple = await ap.BitmapDescriptor.fromAssetImage(
-        const ImageConfiguration(size: Size(30, 30)), MyIcons.mapMarkerIcon);
-    if (mounted) setState(() {});
-  }
+  ml.Symbol? _driver;
+  bool _drawing = false;
+  bool _dirty = false;
+  List? _drawnRoute;
+  bool _fitOnce = false;
 
   Future<void> _loadMapLibreIcons() async {
     if (_freeMapController == null) return;
@@ -71,91 +50,50 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
   }
 
   Future<void> _updateMapUI(RideMapController controller) async {
-    if (!isMapReady) return;
-
-    // 🔥🔥🔥 شرط الحماية الجذري: يمنع إعادة رسم المسار والماركرز الثابتة عند كل تحديث للسائق
-    if (_routeLine != null || _pickupMarker != null || _destMarker != null) {
-      return;
-    }
-
-    if (Platform.isIOS) {
-      _updateAppleUI(controller);
-    } else {
-      _updateMapLibreUI(controller);
-    }
+    final map = _freeMapController;
+    if (!mounted || map == null || !isFreeMapStyleLoaded) return;
+    if (_drawing) { _dirty = true; return; }
+    _drawing = true;
+    try {
+      do {
+        _dirty = false;
+        final points = controller.polylineCoordinates;
+        if (!identical(_drawnRoute, points) && points.length >= 2) {
+          final options = ml.LineOptions(geometry: points.map((p) => ml.LatLng(p.latitude, p.longitude)).toList(),
+            lineColor: '#1682C4', lineWidth: 5);
+          if (_routeLine == null) {
+            _routeLine = await map.addLine(options);
+          } else {
+            await map.updateLine(_routeLine!, options);
+          }
+          _drawnRoute = points;
+          if (!_fitOnce && mounted) { _fitCameraToBoundsUnified(points); _fitOnce = true; }
+        }
+        if (controller.pickupLatLng.latitude != 0) {
+          final p = controller.pickupLatLng;
+          _pickupMarker = await _pin(map, _pickupMarker, ml.LatLng(p.latitude,p.longitude), 'pickup_icon', 0.25);
+        }
+        if (controller.destinationLatLng.latitude != 0) {
+          final p = controller.destinationLatLng;
+          _destMarker = await _pin(map, _destMarker, ml.LatLng(p.latitude,p.longitude), 'dest_icon', 0.25);
+        }
+        final d = controller.driverLatLng;
+        if (d.latitude != 0) {
+          _driver = await _pin(map, _driver, ml.LatLng(d.latitude,d.longitude),
+            controller.activeServiceId == 2 ? 'tuktuk_icon' : 'car_icon', 0.4, controller.driverRotation);
+        }
+      } while (mounted && _dirty);
+    } catch (e) {
+      debugPrint('Trip map unavailable: $e');
+    } finally { _drawing = false; }
   }
 
-  void _updateAppleUI(RideMapController controller) {
-    if (appleController == null) return;
-    setState(() {
-      applePolylines.clear();
-      appleAnnotations.clear();
-
-      if (controller.polylineCoordinates.isNotEmpty) {
-        applePolylines.add(ap.Polyline(
-          polylineId:  ap.PolylineId('route'),
-          points: controller.polylineCoordinates.map((e) => ap.LatLng(e.latitude, e.longitude)).toList(),
-          color: MyColor.primaryColor,
-          width: 5,
-          jointType: ap.JointType.round,
-        ));
-        _fitCameraToBoundsUnified(controller.polylineCoordinates);
-      }
-
-      if (controller.pickupLatLng.latitude != 0 && pickupIconApple != null) {
-        appleAnnotations.add(ap.Annotation(
-          annotationId:  ap.AnnotationId('pickup'),
-          position: ap.LatLng(controller.pickupLatLng.latitude, controller.pickupLatLng.longitude),
-          icon: pickupIconApple!,
-        ));
-      }
-
-      if (controller.destinationLatLng.latitude != 0 && destIconApple != null) {
-        appleAnnotations.add(ap.Annotation(
-          annotationId:  ap.AnnotationId('dest'),
-          position: ap.LatLng(controller.destinationLatLng.latitude, controller.destinationLatLng.longitude),
-          icon: destIconApple!,
-        ));
-      }
-    });
-  }
-
-  void _updateMapLibreUI(RideMapController controller) async {
-    if (_freeMapController == null || !isFreeMapStyleLoaded) return;
-
-    if (controller.polylineCoordinates.isNotEmpty) {
-      final List<ml.LatLng> line = controller.polylineCoordinates
-          .map((e) => ml.LatLng(e.latitude, e.longitude))
-          .toList();
-
-      String hexColor = '#${MyColor.primaryColor.value.toRadixString(16).substring(2, 8)}';
-
-      _routeLine = await _freeMapController!.addLine(ml.LineOptions(
-        geometry: line,
-        lineColor: hexColor,
-        lineWidth: 5.0,
-        lineOpacity: 1.0,
-      ));
-      _fitCameraToBoundsUnified(controller.polylineCoordinates);
-    }
-
-    if (controller.pickupLatLng.latitude != 0) {
-      _pickupMarker = await _freeMapController!.addSymbol(ml.SymbolOptions(
-        geometry: ml.LatLng(controller.pickupLatLng.latitude, controller.pickupLatLng.longitude),
-        iconImage: 'pickup_icon',
-        iconSize: 0.25,
-        iconAnchor: 'bottom',
-      ));
-    }
-
-    if (controller.destinationLatLng.latitude != 0) {
-      _destMarker = await _freeMapController!.addSymbol(ml.SymbolOptions(
-        geometry: ml.LatLng(controller.destinationLatLng.latitude, controller.destinationLatLng.longitude),
-        iconImage: 'dest_icon',
-        iconSize: 0.25,
-        iconAnchor: 'bottom',
-      ));
-    }
+  Future<ml.Symbol> _pin(ml.MapLibreMapController map, ml.Symbol? previous, ml.LatLng point,
+    String icon, double size, [double rotation = 0]) async {
+    final options = ml.SymbolOptions(geometry: point, iconImage: icon, iconSize: size, iconRotate: rotation);
+    if (previous == null) return map.addSymbol(options);
+    await map.updateSymbol(previous, options);
+    return previous;
   }
 
   void _fitCameraToBoundsUnified(List points) {
@@ -168,10 +106,7 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
       if (p.longitude > maxLng) maxLng = p.longitude;
     }
 
-    if (Platform.isIOS && appleController != null) {
-      appleController!.animateCamera(ap.CameraUpdate.newLatLngBounds(
-          ap.LatLngBounds(southwest: ap.LatLng(minLat, minLng), northeast: ap.LatLng(maxLat, maxLng)), 70.0));
-    } else if (!Platform.isIOS && _freeMapController != null && isFreeMapStyleLoaded) {
+    if (_freeMapController != null && isFreeMapStyleLoaded) {
       _freeMapController!.animateCamera(ml.CameraUpdate.newLatLngBounds(
           ml.LatLngBounds(southwest: ml.LatLng(minLat, minLng), northeast: ml.LatLng(maxLat, maxLng)),
           left: 70, right: 70, top: 70, bottom: 70));
@@ -187,38 +122,27 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
           final initialLng = (controller.pickupLatLng.longitude == 0) ? 44.3661 : controller.pickupLatLng.longitude;
 
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (isMapReady) _updateMapUI(controller);
+            if (mounted) _updateMapUI(controller);
           });
 
           return Stack(
             children: [
-              Platform.isIOS
-                  ? ap.AppleMap(
-                initialCameraPosition: ap.CameraPosition(target: ap.LatLng(initialLat, initialLng), zoom: 14),
-                onMapCreated: (c) {
-                  appleController = c;
-                  setState(() => isMapReady = true);
-                  // 🔥 تمرير الـ Controller لـ RideMapController ليتمكن من رسم السائق فقط
-                  controller.setAppleController(c);
-                },
-                annotations: appleAnnotations, polylines: applePolylines,
-                myLocationEnabled: true, myLocationButtonEnabled: false,
-              )
-                  : ml.MapLibreMap(
-                styleString: 'https://tiles.openfreemap.org/styles/liberty',
+              ml.MapLibreMap(
+                styleString: 'https://tiles.openfreemap.org/styles/bright',
                 initialCameraPosition: ml.CameraPosition(target: ml.LatLng(initialLat, initialLng), zoom: 14),
                 onMapCreated: (c) {
                   _freeMapController = c;
-                  setState(() => isMapReady = true);
+
                   // 🔥 تمرير الـ Controller لـ RideMapController ليتمكن من رسم السائق فقط
                   controller.setMapLibreController(c);
                 },
                 onStyleLoadedCallback: () async {
-                  isFreeMapStyleLoaded = true;
                   await _loadMapLibreIcons();
+                  if (!mounted) return;
+                  isFreeMapStyleLoaded = true;
                   _updateMapUI(controller);
                 },
-                myLocationEnabled: true,
+                myLocationEnabled: false,
                 myLocationRenderMode: ml.MyLocationRenderMode.normal,
               ),
               Positioned(

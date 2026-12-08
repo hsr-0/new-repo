@@ -60,7 +60,7 @@ class SelectLocationController extends GetxController {
   }
 
   void setMapLibreController(ml.MapLibreMapController map) {
-    if (Platform.isIOS) return;
+
     mapLibreController = map;
   }
 
@@ -94,10 +94,23 @@ class SelectLocationController extends GetxController {
   List<ll.LatLng> polylineCoordinates = [];
 
   bool isSearched = false;
+  String searchMessage = '';
+  int _searchVersion = 0;
+
+  void destinationEdited() {
+    ++_searchVersion;
+    destinationLatlong = const ll.LatLng(0, 0);
+    allPredictions.clear();
+    searchMessage = '';
+    isSearched = false;
+    update();
+  }
+
   List<Prediction> allPredictions = [];
   String selectedAddressFromSearch = '';
 
   void clearTextFiled(int index) {
+    if (index == 1) destinationEdited();
     if (index == 0) {
       pickUpController.text = '';
       pickupLatlong = const ll.LatLng(0, 0);
@@ -119,6 +132,14 @@ class SelectLocationController extends GetxController {
   void initialize() async {
     // ✅ نضمن أن الفهرس النشط هو نفسه الذي فُتحت به الشاشة في البداية
     _activeLocationIndex = initialIndex;
+    pickupLatlong = const ll.LatLng(0, 0);
+    destinationLatlong = const ll.LatLng(0, 0);
+    pickUpController.clear();
+    destinationController.clear();
+    allPredictions.clear();
+    ++_searchVersion;
+    searchMessage = '';
+    isSearched = false;
 
     if (homeController.selectedLocations.isNotEmpty) {
       final pickupInfo = homeController.getSelectedLocationInfoAtIndex(0);
@@ -137,12 +158,39 @@ class SelectLocationController extends GetxController {
       }
     }
 
-    if (homeController.selectedLocations.length < 2) {
-      await getCurrentPosition(isLoading1stTime: true, pickupLocationForIndex: _activeLocationIndex);
+    update();
+  }
+
+  Future<geo.Position?> requestPickupPosition() async {
+    try {
+      if (!await geo.Geolocator.isLocationServiceEnabled()) {
+        Get.snackbar('الموقع مطفأ', 'فعّل خدمة الموقع أو اختر نقطة الصعود يدوياً.',
+          mainButton: TextButton(onPressed: geo.Geolocator.openLocationSettings, child: const Text('الإعدادات')));
+        return null;
+      }
+      var permission = await geo.Geolocator.checkPermission();
+      if (permission == geo.LocationPermission.denied) permission = await geo.Geolocator.requestPermission();
+      if (permission == geo.LocationPermission.deniedForever) {
+        Get.snackbar('إذن الموقع', 'تقدر تسمح بالموقع من إعدادات التطبيق أو تختاره يدوياً.',
+          mainButton: TextButton(onPressed: geo.Geolocator.openAppSettings, child: const Text('الإعدادات')));
+        return null;
+      }
+      if (permission != geo.LocationPermission.whileInUse && permission != geo.LocationPermission.always) {
+        Get.snackbar('إذن الموقع', 'اختر نقطة الصعود عبر الخريطة.');
+        return null;
+      }
+      return currentPosition = await geo.Geolocator.getCurrentPosition(desiredAccuracy: geo.LocationAccuracy.high,
+        timeLimit: const Duration(seconds: 12));
+    } catch (_) {
+      Get.snackbar('الموقع', 'تعذر تحديد موقعك. تقدر تختاره عبر الخريطة.');
+      return null;
     }
   }
 
   Future<void> searchYourAddress({required String locationName, void Function()? onSuccessCallback}) async {
+    if (destinationController.text.trim() != locationName.trim()) return;
+    final version = ++_searchVersion;
+    searchMessage = '';
     if (locationName.trim().isEmpty) {
       allPredictions.clear();
       update();
@@ -155,6 +203,8 @@ class SelectLocationController extends GetxController {
       final response = await locationSearchRepo.searchAddressByLocationName(
         text: locationName,
         position: currentPosition,
+        pickupLat: pickupLatlong.latitude == 0 ? null : pickupLatlong.latitude,
+        pickupLng: pickupLatlong.latitude == 0 ? null : pickupLatlong.longitude,
       );
 
       List<Prediction> finalResults = [];
@@ -180,28 +230,36 @@ class SelectLocationController extends GetxController {
           }
         }
       }
+      if (version != _searchVersion) return;
       allPredictions = finalResults;
+      if (finalResults.isEmpty) searchMessage = 'ما لقينا عنوان مطابق. جرّب اسم شارع أو حدّد الوجهة بالخريطة.';
       if (onSuccessCallback != null) onSuccessCallback();
     } catch (e) {
-      print('🔴 Search Error: $e');
+      if (version == _searchVersion) searchMessage = 'تعذر الوصول لبحث العناوين. حاول مرة ثانية أو استخدم الخريطة.';
     } finally {
-      isSearched = false;
-      update();
+      if (version == _searchVersion) { isSearched = false; update(); }
     }
   }
 
-  Future<void> openMap(double latitude, double longitude, {bool isMapDrag = false}) async {
+  Future<void> openMap(double latitude, double longitude, {bool isMapDrag = false, int? targetIndex, String? label}) async {
+    final index = targetIndex ?? _activeLocationIndex;
     try {
       isLoading = true;
       update();
 
-      String? address = await locationSearchRepo.getActualAddress(latitude, longitude);
+      String? address = label ?? await locationSearchRepo.getActualAddress(latitude, longitude);
       if (address == null || address.isEmpty) address = "موقع محدد في الخريطة";
 
+      if (index == 1) {
+        ++_searchVersion;
+        allPredictions.clear();
+        searchMessage = '';
+        isSearched = false;
+      }
       currentAddress.value = address;
 
       // ✅ استخدام المتغير المحلي الموثوق
-      if (_activeLocationIndex == 0) {
+      if (index == 0) {
         pickUpController.text = address;
         pickupLatlong = ll.LatLng(latitude, longitude);
       } else {
@@ -209,18 +267,13 @@ class SelectLocationController extends GetxController {
         destinationLatlong = ll.LatLng(latitude, longitude);
       }
 
-      homeController.addLocationAtIndex(
-        SelectedLocationInfo(latitude: latitude, longitude: longitude, fullAddress: address),
-        _activeLocationIndex,
-      );
-
       if (pickupLatlong.latitude != 0 && destinationLatlong.latitude != 0) {
-        await _generateRoutePolyline(fitBounds: !isMapDrag);
+        unawaited(_generateRoutePolyline(fitBounds: !isMapDrag));
       } else {
         clearPolylines();
       }
     } catch (e) {
-      print("🔴 Error in openMap: $e");
+      rethrow;
     } finally {
       isLoading = false;
       update();
@@ -260,7 +313,7 @@ class SelectLocationController extends GetxController {
     animator.clearPolylines(mapLibreController);
 
     // 🔥 إعادة تشغيل الأنيميشن (المسار العصري)
-    if (Platform.isIOS) {
+    if (mapLibreController == null && appleController != null) {
       animator.animatePolyline(
           points,
           'main_route',
@@ -343,7 +396,7 @@ class SelectLocationController extends GetxController {
         ap.LatLngBounds(southwest: ap.LatLng(minLat, minLng), northeast: ap.LatLng(maxLat, maxLng)),
         50.0,
       ));
-    } else if (!Platform.isIOS && mapLibreController != null) {
+    } else if (mapLibreController != null) {
       mapLibreController!.animateCamera(ml.CameraUpdate.newLatLngBounds(
         ml.LatLngBounds(southwest: ml.LatLng(minLat, minLng), northeast: ml.LatLng(maxLat, maxLng)),
         left: 50, top: 100, right: 50, bottom: 300,
@@ -398,7 +451,7 @@ class SelectLocationController extends GetxController {
 
     if (Platform.isIOS && appleController != null) {
       appleController!.animateCamera(ap.CameraUpdate.newLatLng(ap.LatLng(selectedLatitude, selectedLongitude)));
-    } else if (!Platform.isIOS && mapLibreController != null) {
+    } else if (mapLibreController != null) {
       mapLibreController!.animateCamera(ml.CameraUpdate.newLatLngZoom(
           ml.LatLng(selectedLatitude, selectedLongitude), 17.5
       ));

@@ -60,6 +60,11 @@ class ApiClient extends LocalStorageService {
 
       dioX.Response response;
 
+      if (requestUrl.startsWith(Environment.baseUrl)) {
+        _dio.options.headers['X-Beytei-Taxi-Protocol'] = '2';
+      } else {
+        _dio.options.headers.remove('X-Beytei-Taxi-Protocol');
+      }
       switch (method) {
         case Method.postMethod:
           if (passHeader) {
