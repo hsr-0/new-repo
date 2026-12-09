@@ -25,7 +25,7 @@ class RideDetailsScreen extends StatefulWidget {
   State<RideDetailsScreen> createState() => _RideDetailsScreenState();
 }
 
-class _RideDetailsScreenState extends State<RideDetailsScreen> {
+class _RideDetailsScreenState extends State<RideDetailsScreen> with WidgetsBindingObserver {
   DraggableScrollableController draggableScrollableController = DraggableScrollableController();
 
   // 🔥 1. حفظ مرجع للـ MapController للتحكم في التتبع
@@ -44,27 +44,30 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
     Get.put(PusherRideController(apiClient: Get.find(), rideMessageController: Get.find(), rideDetailsController: controller, rideID: widget.rideId));
 
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
 
     WidgetsBinding.instance.addPostFrameCallback((timeStamp) {
       // استدعاء البيانات الأولية
       controller.initialData(widget.rideId);
-
-      // 🔥 بدء التتبع مباشرة (بدون .then لأن initialData ترجع void)
-      Future.delayed(const Duration(milliseconds: 500), () {
-        final status = controller.ride.status;
-        if (status == 'active' || status == 'running' || status == 'accepted' || status == 'pick_up') {
-          _mapController.startLiveTracking(widget.rideId);
-        }
-      });
 
       Get.find<PusherRideController>().ensureConnection();
     });
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && ModalRoute.of(context)?.isCurrent == true) {
+      Get.find<PusherRideController>().ensureConnection();
+      Get.find<RideDetailsController>().getRideDetails(widget.rideId, shouldLoading: false);
+    }
+  }
+
+  @override
   void dispose() {
     // 🔥 4. إيقاف التتبع وتنظيف الذاكرة عند الخروج من الشاشة
+    WidgetsBinding.instance.removeObserver(this);
     _mapController.stopLiveTracking(widget.rideId);
+    draggableScrollableController.dispose();
     super.dispose();
   }
 

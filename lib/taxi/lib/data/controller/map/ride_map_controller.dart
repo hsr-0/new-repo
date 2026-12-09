@@ -92,7 +92,7 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
             print("🚗 [LIVE UPDATE] موقع جديد: $newLat, $newLng");
             updateDriverLocation(
               latLng: LatLng(newLat, newLng),
-              isRunning: true,
+              isRunning: _running,
             );
           }
         } catch (e) {
@@ -103,7 +103,7 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
   }
 
   void stopLiveTracking(String rideId) {
-    if (_currentRideId != null) {
+    if (_currentRideId == rideId) {
       pusher.unsubscribe(channelName: 'ride.$rideId');
       _currentRideId = null;
     }
@@ -161,6 +161,7 @@ class RideMapController extends GetxController with GetSingleTickerProviderState
 
   // 🔥 جلب المسار من OSRM وتخزينه في polylineCoordinates (بدون رسم)
   bool _running = false;
+  LatLng get driverTarget => _running ? destinationLatLng : pickupLatLng;
   int _routeGeneration = 0;
   DateTime? _lastDriverRoute;
   String? displayedRide;

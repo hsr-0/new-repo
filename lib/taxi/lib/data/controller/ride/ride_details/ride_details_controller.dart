@@ -111,7 +111,7 @@ class RideDetailsController extends GetxController {
     update();
 
     // ✅ تشغيل المؤقت الذكي بمجرد فتح الشاشة وانتهاء التحميل الأولي
-    startPollingFallback(id);
+    if (!isClosed && rideId == id) startPollingFallback(id);
   }
 
   //ride
@@ -125,6 +125,7 @@ class RideDetailsController extends GetxController {
     update();
 
     ResponseModel responseModel = await repo.getRideDetails(id);
+    if (isClosed || rideId != id) return;
     if (responseModel.statusCode == 200) {
       RideDetailsResponseModel model = RideDetailsResponseModel.fromJson((responseModel.responseJson));
       if (model.status == MyStrings.success) {
@@ -169,11 +170,13 @@ class RideDetailsController extends GetxController {
           isRunning: ride.status == "3",
         );
         if (ride.status == '2' || ride.status == '3') {
-          final raw = responseModel.responseJson['data']?['ride']?['driver'];
+          final payload = responseModel.responseJson['data'];
+          if (payload['ride']?['dispatch_started_at'] == null) mapController.startLiveTracking(id);
+          final raw = payload['driver_location'] ?? payload['ride']?['driver'];
           if (raw is Map) {
             final lat = double.tryParse(raw['current_lat'].toString());
             final lng = double.tryParse(raw['current_lot'].toString());
-            if (lat != null && lng != null) mapController.updateDriverLocation(latLng: LatLng(lat, lng), isRunning: ride.status == '3');
+            if (lat != null && lng != null && lat.isFinite && lng.isFinite && lat.abs() <= 90 && lng.abs() <= 180 && (lat != 0 || lng != 0)) mapController.updateDriverLocation(latLng: LatLng(lat, lng), isRunning: ride.status == '3');
           }
         }
       } else {

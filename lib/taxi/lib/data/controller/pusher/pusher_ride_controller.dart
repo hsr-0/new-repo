@@ -172,9 +172,10 @@ class PusherRideController extends GetxController {
       final lat = StringConverter.formatDouble(eventResponse.data?.driverLatitude ?? '0', precision: 10);
       final lng = StringConverter.formatDouble(eventResponse.data?.driverLongitude ?? '0', precision: 10);
 
+      if (!lat.isFinite || !lng.isFinite || lat.abs() > 90 || lng.abs() > 180 || (lat == 0 && lng == 0)) return;
       rideDetailsController.mapController.updateDriverLocation(
         latLng: LatLng(lat, lng),
-        isRunning: false,
+        isRunning: rideDetailsController.ride.status == AppStatus.RIDE_RUNNING,
       );
     }
   }

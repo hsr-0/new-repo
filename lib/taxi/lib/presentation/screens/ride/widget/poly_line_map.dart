@@ -30,6 +30,7 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
   bool _dirty = false;
   List? _drawnRoute;
   bool _fitOnce = false;
+  bool _showedDriver = false;
 
   Future<void> _loadMapLibreIcons() async {
     if (_freeMapController == null) return;
@@ -81,6 +82,12 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
         if (d.latitude != 0) {
           _driver = await _pin(map, _driver, ml.LatLng(d.latitude,d.longitude),
             controller.activeServiceId == 2 ? 'tuktuk_icon' : 'car_icon', 0.4, controller.driverRotation);
+          if (!_showedDriver && mounted) {
+            final target = controller.driverTarget;
+            if (target != d) _fitCameraToBoundsUnified([d, target]);
+            _showedDriver = true;
+            _fitOnce = true;
+          }
         }
       } while (mounted && _dirty);
     } catch (e) {

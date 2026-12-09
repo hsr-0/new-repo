@@ -23,9 +23,7 @@ import 'package:cosmetic_store/taxi/lib/core/utils/util.dart';
 import 'package:cosmetic_store/taxi/lib/data/model/general_setting/general_setting_response_model.dart';
 import 'package:cosmetic_store/taxi/lib/data/model/location/selected_location_info.dart';
 import 'package:cosmetic_store/taxi/lib/data/repo/home/home_repo.dart';
-import 'package:cosmetic_store/taxi/lib/data/services/running_ride_service.dart';
 import 'package:cosmetic_store/taxi/lib/presentation/components/bottom-sheet/custom_bottom_sheet.dart';
-import 'package:cosmetic_store/taxi/lib/presentation/components/dialog/app_dialog.dart';
 import 'package:cosmetic_store/taxi/lib/presentation/components/snack_bar/show_custom_snackbar.dart';
 import 'package:cosmetic_store/taxi/lib/presentation/screens/home/widgets/bottomsheet/ride_distance_warning_bottom_sheet.dart';
 
@@ -153,26 +151,7 @@ class HomeController extends GetxController {
           gatewayImagePath = model.data?.gatewayImagePath ?? '';
           userImagePath = model.data?.userImagePath ?? '';
 
-          if (model.data?.runningRide != null && RunningRideService.instance.isRunningShow == false) {
-            RunningRideService.instance.setIsRunning(true);
-            runningRide = model.data!.runningRide!;
-            AppDialog().showRideDetailsDialog(
-              Get.context!,
-              title: MyStrings.runningRideAlertTitle.tr,
-              description: MyStrings.runningRideAlertSubTitle,
-              barrierDismissible: true,
-              onTap: () {
-                Get.toNamed(
-                  RouteHelper.rideDetailsScreen,
-                  arguments: runningRide.id,
-                );
-              },
-              onClose: () {
-                Get.closeAllSnackbars();
-                Get.back();
-              },
-            );
-          }
+          runningRide = model.data?.runningRide ?? RideModel(id: '-1');
           update();
         } else {
           CustomSnackBar.error(errorList: model.message ?? [MyStrings.somethingWentWrong]);
@@ -222,10 +201,8 @@ class HomeController extends GetxController {
         if (model.status == MyStrings.success) {
           clearData();
           if (Get.currentRoute != RouteHelper.rideDetailsScreen) {
-            Get.toNamed(
-              RouteHelper.rideDetailsScreen,
-              arguments: model.data?.ride?.id,
-            );
+            Get.toNamed(RouteHelper.rideDetailsScreen, arguments: model.data?.ride?.id)
+                ?.then((_) { if (!isClosed) loadData(shouldLoad: false); });
           }
         } else {
           CustomSnackBar.error(errorList: model.message ?? [MyStrings.somethingWentWrong]);
