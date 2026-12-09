@@ -310,7 +310,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
   Future<void> _loadAndDrawCustomPlaces(ml.MapLibreMapController controller) async {
     // 1. إذا كانت البيانات مخزنة مسبقاً في الذاكرة، ارسمها فوراً (سرعة 0 مللي ثانية)
     if (_cachedCustomPlaces != null) {
-      _drawPlacesOnMap(controller, _cachedCustomPlaces!);
+      await _drawPlacesOnMap(controller, _cachedCustomPlaces!);
       return;
     }
 
@@ -322,10 +322,14 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
       final response = await http.get(Uri.parse('https://taxi.beytei.com/api/custom-places'));
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
+        if (data is! Map<String, dynamic> ||
+            data['type'] != 'FeatureCollection' || data['features'] is! List) {
+          return;
+        }
         _cachedCustomPlaces = data; // ✅ حفظ البيانات في الذاكرة للاستخدام المستقبلي
 
         if (mounted) {
-          _drawPlacesOnMap(controller, data);
+          await _drawPlacesOnMap(controller, data);
         }
       }
     } catch (e) {
@@ -336,39 +340,35 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
   }
 
   // ✅ دالة منفصلة للرسم فقط لضمان السلاسة والأداء العالي
-  void _drawPlacesOnMap(ml.MapLibreMapController controller, Map<String, dynamic> geoJsonData) {
+  Future<void> _drawPlacesOnMap(ml.MapLibreMapController controller, Map<String, dynamic> geoJsonData) async {
     try {
       final int placesCount = geoJsonData['features']?.length ?? 0;
 
-      controller.addSource(
+      await controller.addGeoJsonSource("custom_places_source", geoJsonData);
+      if (!mounted) return;
+      await controller.addLayer(
         "custom_places_source",
-        ml.GeojsonSourceProperties(data: jsonEncode(geoJsonData)),
-      ).then((_) {
-        if (!mounted) return;
-        controller.addLayer(
-          "custom_places_source",
-          "custom_places_layer",
-          ml.SymbolLayerProperties(
-            iconImage: "pickup_icon", // يمكن استخدام أيقونة صغيرة مخصصة للأماكن لاحقاً
-            iconSize: 0.5,
-            iconAnchor: "center",
-            textField: ['get', 'name'],
-            textSize: 13.0,
-            textFont: ["Noto Sans Arabic Regular"],
-            textAnchor: "top",
-            textOffset: [0.0, 1.8],
-            textHaloColor: "#000000",
-            textHaloWidth: 2.5,
-            textColor: [
-              'match',
-              ['get', 'type'],
-              'street', '#FFD700', // ذهبي للشوارع
-              '#FFFFFF', // أبيض للأماكن
-            ],
-          ),
-        );
-        print('✅ تم رسم $placesCount مكان بنجاح (من الذاكرة أو الشبكة)');
-      });
+        "custom_places_layer",
+        ml.SymbolLayerProperties(
+          iconImage: "pickup_icon", // يمكن استخدام أيقونة صغيرة مخصصة للأماكن لاحقاً
+          iconSize: 0.5,
+          iconAnchor: "center",
+          textField: ['get', 'name'],
+          textSize: 13.0,
+          textFont: ["Noto Sans Arabic Regular"],
+          textAnchor: "top",
+          textOffset: [0.0, 1.8],
+          textHaloColor: "#000000",
+          textHaloWidth: 2.5,
+          textColor: [
+            'match',
+            ['get', 'type'],
+            'street', '#FFD700', // ذهبي للشوارع
+            '#FFFFFF', // أبيض للأماكن
+          ],
+        ),
+      );
+      print('✅ تم رسم $placesCount مكان بنجاح (من الذاكرة أو الشبكة)');
     } catch (e) {
       print('❌ خطأ في رسم طبقة الأماكن: $e');
     }
