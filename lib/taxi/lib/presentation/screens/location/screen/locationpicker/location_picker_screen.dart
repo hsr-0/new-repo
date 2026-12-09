@@ -36,7 +36,8 @@ import '../../../../../data/model/location/selected_location_info.dart';
 
 class LocationPickerScreen extends StatefulWidget {
   final int pickupLocationForIndex;
-  const LocationPickerScreen({super.key, required this.pickupLocationForIndex});
+  final http.Client? placesClient;
+  const LocationPickerScreen({super.key, required this.pickupLocationForIndex, this.placesClient});
 
   @override
   State<LocationPickerScreen> createState() => _LocationPickerScreenState();
@@ -319,7 +320,8 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> with Ticker
 
     _isFetchingPlaces = true;
     try {
-      final response = await http.get(Uri.parse('https://taxi.beytei.com/api/custom-places'));
+      final uri = Uri.parse('https://taxi.beytei.com/api/custom-places');
+      final response = await (widget.placesClient?.get(uri) ?? http.get(uri));
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         if (data is! Map<String, dynamic> ||

@@ -1,0 +1,24 @@
+name: Taxi destination iOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'lib/taxi/lib/presentation/screens/location/screen/locationpicker/**'
+      - 'lib/taxi/lib/data/controller/location/select_location_controller.dart'
+      - 'integration_test/taxi_destination_ios_test.dart'
+      - 'tool/test_taxi_destination_ios.sh'
+      - '.github/workflows/taxi-destination-ios.yml'
+permissions:
+  contents: read
+jobs:
+  destination:
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+          cache: true
+      - run: bash tool/test_taxi_destination_ios.sh

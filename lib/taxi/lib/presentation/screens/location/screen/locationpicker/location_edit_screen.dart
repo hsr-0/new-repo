@@ -16,7 +16,8 @@ import '../../../../../core/utils/my_strings.dart';
 import '../../../../../data/controller/location/select_location_controller.dart';
 
 class EditLocationPickerScreen extends StatefulWidget {
-  const EditLocationPickerScreen({super.key, required this.selectedIndex});
+  const EditLocationPickerScreen({super.key, required this.selectedIndex, this.onMapReady});
+  final ValueChanged<ml.MapLibreMapController>? onMapReady;
   final int selectedIndex; // 0 = Pickup, 1 = Destination
 
   @override
@@ -76,6 +77,7 @@ class _EditLocationPickerScreenState extends State<EditLocationPickerScreen> {
         onStyleLoadedCallback: () {
           if (!mounted) return;
           setState(() => _ready = true);
+          widget.onMapReady?.call(mapLibreController!);
           _vehicles.start(mapLibreController!, ml.LatLng(_currentLat, _currentLng));
         },
       ),
