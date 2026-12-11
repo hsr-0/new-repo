@@ -31,6 +31,7 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> with WidgetsBindi
 
   // 🔥 1. حفظ مرجع للـ MapController للتحكم في التتبع
   late RideMapController _mapController;
+  final _tripMapKey = GlobalKey<PolyLineMapScreenState>();
 
   @override
   void initState() {
@@ -72,10 +73,8 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> with WidgetsBindi
     super.dispose();
   }
 
-  Future _zoomBasedOnExtent(double extent) async {
-    // نتحقق من وجود النقاط، لكن لا نمررها للدالة لأنها تعرفها مسبقاً
-    if (_mapController.polylineCoordinates.isEmpty) return;
-    _mapController.fitPolylineBounds();
+  void _zoomBasedOnExtent(double extent) {
+    _tripMapKey.currentState?.fitRoute();
   }
 
   @override
@@ -117,7 +116,7 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> with WidgetsBindi
                     // 🔥 5. تغليف الخريطة بـ GetBuilder لضمان تحديث موقع السيارة
                     child: GetBuilder<RideMapController>(
                       builder: (mapCtrl) {
-                        return const PolyLineMapScreen();
+                        return PolyLineMapScreen(key: _tripMapKey);
                       },
                     ),
                   ),
