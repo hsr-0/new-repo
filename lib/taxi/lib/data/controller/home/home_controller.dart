@@ -1,3 +1,4 @@
+import 'package:cosmetic_store/taxi/lib/core/utils/ride_create_timing.dart';
 import 'dart:async';
 import 'dart:convert'; // ✅ تمت الإضافة للتعامل مع JSON
 import 'package:http/http.dart' as http; // ✅ تمت الإضافة للاتصال بالسيرفر
@@ -168,7 +169,8 @@ class HomeController extends GetxController {
   }
 
   bool isSubmitLoading = false;
-  Future<void> createRide() async {
+  Future<void> createRide({RideCreateTiming? timing}) async {
+    if (isSubmitLoading) return;
     isSubmitLoading = true;
     update();
     try {
@@ -178,6 +180,7 @@ class HomeController extends GetxController {
         finalNote = "$finalNote [تم تطبيق كود خصم: $appliedCouponCode]";
       }
 
+      timing?.mark('request_start');
       ResponseModel responseModel = await homeRepo.createRide(
         data: CreateRideRequestModel(
           serviceId: selectedService.id!,
@@ -196,11 +199,13 @@ class HomeController extends GetxController {
           gatewayCurrencyId: selectedPaymentMethod.id!,
         ),
       );
+      timing?.mark('response_received');
       if (responseModel.statusCode == 200) {
         CreateRideResponseModel model = CreateRideResponseModel.fromJson((responseModel.responseJson));
         if (model.status == MyStrings.success) {
           clearData();
           if (Get.currentRoute != RouteHelper.rideDetailsScreen) {
+            timing?.waitForDetails(model.data?.ride?.id.toString() ?? '');
             Get.toNamed(RouteHelper.rideDetailsScreen, arguments: model.data?.ride?.id)
                 ?.then((_) { if (!isClosed) loadData(shouldLoad: false); });
           }

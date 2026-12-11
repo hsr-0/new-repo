@@ -1,3 +1,4 @@
+import 'package:cosmetic_store/taxi/lib/core/utils/ride_create_timing.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:cosmetic_store/taxi/lib/core/helper/string_format_helper.dart';
@@ -268,8 +269,9 @@ class RideCreateForm extends StatelessWidget {
                         text: MyStrings.findDriver.tr,
                         isLoading: controller.isSubmitLoading,
                         press: () {
+                          final timing = RideCreateTiming()..mark('tap');
                           if (controller.isValidForNewRide()) {
-                            controller.createRide();
+                            controller.createRide(timing: timing);
                           }
                         },
                         isOutlined: false,

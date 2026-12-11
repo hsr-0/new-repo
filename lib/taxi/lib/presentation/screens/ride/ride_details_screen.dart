@@ -1,3 +1,4 @@
+import 'package:cosmetic_store/taxi/lib/core/utils/ride_create_timing.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -81,6 +82,9 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> with WidgetsBindi
   Widget build(BuildContext context) {
     return GetBuilder<RideDetailsController>(
       builder: (controller) {
+        if (!controller.isLoading && controller.ride.id.toString() == widget.rideId) {
+          RideCreateTiming.detailsBuilt(widget.rideId);
+        }
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: const SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
