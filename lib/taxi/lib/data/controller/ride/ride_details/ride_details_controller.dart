@@ -172,11 +172,14 @@ class RideDetailsController extends GetxController {
         if (ride.status == '2' || ride.status == '3') {
           final payload = responseModel.responseJson['data'];
           if (payload['ride']?['dispatch_started_at'] == null) mapController.startLiveTracking(id);
-          final raw = payload['driver_location'] ?? payload['ride']?['driver'];
-          if (raw is Map) {
-            final lat = double.tryParse(raw['current_lat'].toString());
-            final lng = double.tryParse(raw['current_lot'].toString());
-            if (lat != null && lng != null && lat.isFinite && lng.isFinite && lat.abs() <= 90 && lng.abs() <= 180 && (lat != 0 || lng != 0)) mapController.updateDriverLocation(latLng: LatLng(lat, lng), isRunning: ride.status == '3');
+          for (final raw in [payload['driver_location'], payload['ride']?['driver']]) {
+            if (raw is! Map) continue;
+            final lat = double.tryParse((raw['current_lat'] ?? raw['latitude'] ?? raw['lat']).toString());
+            final lng = double.tryParse((raw['current_lot'] ?? raw['current_lng'] ?? raw['longitude'] ?? raw['lng']).toString());
+            if (lat == null || lng == null || !lat.isFinite || !lng.isFinite ||
+                lat.abs() > 90 || lng.abs() > 180 || (lat == 0 && lng == 0)) continue;
+            mapController.updateDriverLocation(latLng: LatLng(lat, lng), isRunning: ride.status == '3');
+            break;
           }
         }
       } else {
