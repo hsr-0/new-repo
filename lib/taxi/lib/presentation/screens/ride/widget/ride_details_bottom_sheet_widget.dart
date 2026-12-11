@@ -769,6 +769,15 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
   }
 
   Container buildRideCounterWidget(RideModel ride, String currency) {
+    final arabic = Get.locale?.languageCode == 'ar';
+    var duration = ride.duration ?? '';
+    if (arabic) {
+      duration = duration
+          .replaceAll(RegExp(r'\b(?:minutes?|mins?)\b', caseSensitive: false), 'دقيقة')
+          .replaceAll(RegExp(r'\b(?:hours?|hrs?)\b', caseSensitive: false), 'ساعة');
+    }
+    final fareCurrency = arabic && currency.toUpperCase() == 'IQD' ? 'د.ع' : currency;
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(
@@ -807,8 +816,8 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
             child: FittedBox(
               fit: BoxFit.scaleDown,
               child: rideCardDetails(
-                title: '${ride.duration}',
-                description: MyStrings.estimatedTime,
+                title: duration,
+                description: arabic ? 'الوقت التقديري' : MyStrings.estimatedTime,
               ),
             ),
           ),
@@ -824,7 +833,7 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
             child: FittedBox(
               fit: BoxFit.scaleDown,
               child: rideCardDetails(
-                title: '${StringConverter.formatNumber(ride.amount.toString())} $currency',
+                title: '${StringConverter.formatNumber(ride.amount.toString())} $fareCurrency',
                 description: MyStrings.rideFare,
               ),
             ),
