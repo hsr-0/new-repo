@@ -84,7 +84,11 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
             controller.activeServiceId == 2 ? 'tuktuk_icon' : 'car_icon', 0.4, controller.driverRotation);
           if (!_showedDriver && mounted) {
             final target = controller.driverTarget;
-            if (target != d) _fitCameraToBoundsUnified([d, target]);
+            if (target == d || target.latitude == 0) {
+              await map.animateCamera(ml.CameraUpdate.newLatLng(ml.LatLng(d.latitude, d.longitude)));
+            } else {
+              _fitCameraToBoundsUnified([d, target]);
+            }
             _showedDriver = true;
             _fitOnce = true;
           }
@@ -144,6 +148,8 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
                   controller.setMapLibreController(c);
                 },
                 onStyleLoadedCallback: () async {
+                  await _freeMapController?.setSymbolIconAllowOverlap(true);
+                  if (!mounted) return;
                   await _loadMapLibreIcons();
                   if (!mounted) return;
                   isFreeMapStyleLoaded = true;

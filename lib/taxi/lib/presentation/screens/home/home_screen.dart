@@ -28,31 +28,38 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   double appBarSize = 90.0;
   String? _announcedRide;
 
-  void _offerToResume(HomeController controller) {
+  Future<void> _offerToResume(HomeController controller) async {
     final ride = controller.runningRide;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
         !['2', '3'].contains(ride.status) || ride.id == null || ride.id == _announcedRide) return;
     _announcedRide = ride.id;
-    showModalBottomSheet<bool>(
+    ModalRoute<dynamic>? promptRoute;
+    final open = await showModalBottomSheet<bool>(
       context: context, showDragHandle: true, useSafeArea: true,
-      builder: (sheet) => Padding(
-        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          CircleAvatar(backgroundColor: MyColor.primaryColor, child: const Icon(Icons.local_taxi, color: Colors.white)),
-          const SizedBox(height: 12),
-          Text('لديك رحلة نشطة', style: Theme.of(sheet).textTheme.titleLarge),
-          const SizedBox(height: 8),
-          Text(ride.status == '2' ? 'السائق بطريقه إلى موقع الصعود' : 'تابع موقع السائق ومسار رحلتك'),
-          const SizedBox(height: 18),
-          FilledButton.icon(onPressed: () => Navigator.pop(sheet, true),
-              icon: const Icon(Icons.navigation_outlined), label: const Text('تابع السائق والرحلة')),
-        ]),
-      ),
-    ).then((open) async {
-      if (open != true || !mounted || controller.runningRide.id != ride.id) return;
-      await Get.toNamed(RouteHelper.rideDetailsScreen, arguments: ride.id);
-      if (mounted) controller.loadData(shouldLoad: false);
-    });
+      builder: (sheet) {
+        promptRoute = ModalRoute.of(sheet);
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            CircleAvatar(backgroundColor: MyColor.primaryColor, child: const Icon(Icons.local_taxi, color: Colors.white)),
+            const SizedBox(height: 12),
+            Text('لديك رحلة نشطة', style: Theme.of(sheet).textTheme.titleLarge),
+            const SizedBox(height: 8),
+            Text(ride.status == '2' ? 'السائق بطريقه إلى موقع الصعود' : 'تابع موقع السائق ومسار رحلتك'),
+            const SizedBox(height: 18),
+            FilledButton.icon(onPressed: () {
+              if (promptRoute?.isCurrent == true) Navigator.pop(sheet, true);
+            },
+                icon: const Icon(Icons.navigation_outlined), label: const Text('استمرار')),
+          ]),
+        );
+      },
+    );
+    if (open != true) return;
+    await promptRoute?.completed;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true || controller.runningRide.id != ride.id) return;
+    await Get.toNamed(RouteHelper.rideDetailsScreen, arguments: ride.id);
+    if (mounted) await controller.loadData(shouldLoad: false);
   }
 
   @override
