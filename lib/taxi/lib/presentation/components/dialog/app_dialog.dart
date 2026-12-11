@@ -118,14 +118,17 @@ class AppDialog {
     Color? no,
     bool barrierDismissible = true,
     bool useRootNavigator = true,
-  }) {
-    return showDialog(
+  }) async {
+    ModalRoute<dynamic>? dialogRoute;
+    bool continuing = false;
+    final confirmed = await showDialog<bool>(
       context: context,
       useSafeArea: true,
       barrierDismissible: barrierDismissible,
       useRootNavigator: useRootNavigator,
       traversalEdgeBehavior: TraversalEdgeBehavior.leaveFlutterView,
-      builder: (_) {
+      builder: (dialogContext) {
+        dialogRoute = ModalRoute.of(dialogContext);
         return Dialog(
           surfaceTintColor: MyColor.transparentColor,
           insetPadding: EdgeInsets.zero,
@@ -181,8 +184,9 @@ class AppDialog {
                           RoundedButton(
                               text: MyStrings.continue_.tr,
                               press: () {
-                                Get.back();
-                                onTap();
+                                if (continuing || dialogRoute?.isCurrent != true) return;
+                                continuing = true;
+                                Navigator.of(dialogContext).pop(true);
                               }),
                           const SizedBox(height: Dimensions.space10),
                         ],
@@ -196,5 +200,9 @@ class AppDialog {
         );
       },
     );
+    if (confirmed == true) {
+      await dialogRoute?.completed;
+      if (context.mounted) onTap();
+    }
   }
 }

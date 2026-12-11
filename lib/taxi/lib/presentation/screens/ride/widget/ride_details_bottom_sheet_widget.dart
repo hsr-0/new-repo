@@ -228,7 +228,7 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
                     Row(
                       children: [
                         HeaderText(
-                          text: MyStrings.securityCode,
+                          text: 'رمز بدء الرحلة',
                         ),
                         spaceSide(Dimensions.space20),
                         Expanded(
@@ -769,6 +769,8 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
   }
 
   Container buildRideCounterWidget(RideModel ride, String currency) {
+    final unit = MyUtils.getDistanceLabel(distance: ride.distance, unit: Get.find<ApiClient>().getDistanceUnit()).toString();
+    final arabicUnit = const {'km': 'كم', 'kilometer': 'كم', 'kilometers': 'كم', 'mi': 'ميل', 'miles': 'ميل'}[unit.toLowerCase()] ?? unit;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(
@@ -790,8 +792,8 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
             child: FittedBox(
               fit: BoxFit.scaleDown,
               child: rideCardDetails(
-                title: '${ride.getDistance()} ${MyUtils.getDistanceLabel(distance: ride.distance, unit: Get.find<ApiClient>().getDistanceUnit())}',
-                description: MyStrings.distance,
+                title: '${ride.getDistance()} $arabicUnit',
+                description: 'المسافة',
               ),
             ),
           ),
@@ -807,8 +809,8 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
             child: FittedBox(
               fit: BoxFit.scaleDown,
               child: rideCardDetails(
-                title: '${ride.duration}',
-                description: MyStrings.estimatedTime,
+                title: (ride.duration ?? '').toString().replaceAll(RegExp(r'\b(mins?|minutes?)\b', caseSensitive: false), 'دقيقة'),
+                description: 'الوقت المتوقع',
               ),
             ),
           ),
@@ -824,8 +826,8 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
             child: FittedBox(
               fit: BoxFit.scaleDown,
               child: rideCardDetails(
-                title: '${StringConverter.formatNumber(ride.amount.toString())} $currency',
-                description: MyStrings.rideFare,
+                title: '${StringConverter.formatNumber(ride.amount.toString())} ${currency.toUpperCase() == 'IQD' ? 'د.ع' : currency}',
+                description: 'أجرة الرحلة',
               ),
             ),
           ),

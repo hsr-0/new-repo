@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'ios_ride_map.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
@@ -122,6 +124,7 @@ class _PolyLineMapScreenState extends State<PolyLineMapScreen> with TickerProvid
 
   @override
   Widget build(BuildContext context) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) return const IosRideMap();
     return Scaffold(
       body: GetBuilder<RideMapController>(
         builder: (controller) {
