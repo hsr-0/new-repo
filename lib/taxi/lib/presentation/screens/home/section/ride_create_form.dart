@@ -266,8 +266,8 @@ class RideCreateForm extends StatelessWidget {
                   children: [
                     Expanded(
                       child: RoundedButton(
-                        text: MyStrings.findDriver.tr,
-                        isLoading: controller.isSubmitLoading,
+                        text: controller.isSubmitLoading ? 'جارٍ إرسال طلبك…' : MyStrings.findDriver.tr,
+                        isDisabled: controller.isSubmitLoading,
                         press: () {
                           final timing = RideCreateTiming()..mark('tap');
                           if (controller.isValidForNewRide()) {

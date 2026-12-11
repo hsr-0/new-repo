@@ -68,9 +68,26 @@ class PolyLineMapScreenState extends State<PolyLineMapScreen> {
       ), children: [
         TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
             userAgentPackageName: 'com.beytei.customer'),
-        if (route.length > 1) PolylineLayer(polylines: [
-          Polyline(points: route, color: const Color(0xff1682c4), strokeWidth: 5),
-        ]),
+        if (route.length > 1) TweenAnimationBuilder<double>(
+          key: ObjectKey(ride.polylineCoordinates),
+          tween: Tween(begin: 0, end: 1),
+          duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 1400),
+          curve: Curves.easeInOut,
+          builder: (_, progress, __) {
+            final offset = progress * (route.length - 1);
+            final index = offset.floor();
+            final a = route[index];
+            final b = route[math.min(index + 1, route.length - 1)];
+            final fraction = offset - index;
+            final tip = LatLng(a.latitude + (b.latitude - a.latitude) * fraction,
+                a.longitude + (b.longitude - a.longitude) * fraction);
+            return PolylineLayer(polylines: [
+              Polyline(points: route, color: const Color(0xffcabbed), strokeWidth: 5),
+              Polyline(points: [...route.take(index + 1), tip],
+                  color: const Color(0xff7636ed), strokeWidth: 5),
+            ]);
+          },
+        ),
         MarkerLayer(markers: [
           if (usable(ride.pickupLatLng)) Marker(point: ride.pickupLatLng,
               child: const Icon(Icons.trip_origin, color: Colors.green)),

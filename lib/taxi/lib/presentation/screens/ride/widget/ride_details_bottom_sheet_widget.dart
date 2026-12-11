@@ -88,13 +88,13 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           HeaderText(
-                            text: MyStrings.searchingForDriver.tr,
+                            text: 'جارٍ البحث عن سائق',
                             style: boldMediumLarge.copyWith(
                               color: MyColor.getHeadingTextColor(),
                             ),
                           ),
                           SmallText(
-                            text: MyStrings.itMayTakeSomeTimes.tr,
+                            text: 'سنخبرك عند قبول الطلب',
                             textStyle: regularDefault.copyWith(
                               color: MyColor.getBodyTextColor(),
                             ),
@@ -241,6 +241,7 @@ class RideDetailsBottomSheetWidget extends StatelessWidget {
                                 );
                               },
                               child: Row(
+                                textDirection: TextDirection.rtl,
                                 children: [
                                   ...'${ride.otp}'.split('').asMap().entries.map(
                                     (entry) {

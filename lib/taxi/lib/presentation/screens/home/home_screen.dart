@@ -1,3 +1,4 @@
+import 'package:cosmetic_store/taxi/lib/presentation/components/dialog/app_dialog.dart';
 import '../../../core/route/route.dart';
 import 'dart:io';
 import 'package:cosmetic_store/taxi/lib/core/utils/dimensions.dart';
@@ -33,36 +34,17 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
         !['2', '3'].contains(ride.status) || ride.id == null || ride.id == _announcedRide) return;
     _announcedRide = ride.id;
-    ModalRoute<dynamic>? sheetRoute;
-    bool continuing = false;
-    showModalBottomSheet<bool>(
-      context: context, showDragHandle: true, useSafeArea: true,
-      builder: (sheet) {
-        sheetRoute = ModalRoute.of(sheet);
-        return Padding(
-        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          CircleAvatar(backgroundColor: MyColor.primaryColor, child: const Icon(Icons.local_taxi, color: Colors.white)),
-          const SizedBox(height: 12),
-          Text('لديك رحلة نشطة', style: Theme.of(sheet).textTheme.titleLarge),
-          const SizedBox(height: 8),
-          Text(ride.status == '2' ? 'السائق بطريقه إلى موقع الصعود' : 'تابع موقع السائق ومسار رحلتك'),
-          const SizedBox(height: 18),
-          FilledButton.icon(onPressed: () {
-            if (continuing || sheetRoute?.isCurrent != true) return;
-            continuing = true;
-            Navigator.of(sheet).pop(true);
-          },
-              icon: const Icon(Icons.navigation_outlined), label: const Text('استمرار')),
-        ]),
-      );
+    AppDialog().showRideDetailsDialog(context,
+      title: 'لديك رحلة نشطة',
+      description: ride.status == '2'
+          ? 'السائق في طريقه إلى موقع الصعود. اضغط استمرار لمتابعته على الخريطة.'
+          : 'رحلتك جارية. اضغط استمرار لمشاهدة موقع السائق ومسار الرحلة.',
+      onTap: () async {
+        if (!mounted || controller.runningRide.id != ride.id) return;
+        await Get.toNamed(RouteHelper.rideDetailsScreen, arguments: ride.id);
+        if (mounted) controller.loadData(shouldLoad: false);
       },
-    ).then((open) async {
-      await sheetRoute?.completed;
-      if (open != true || !mounted || controller.runningRide.id != ride.id) return;
-      await Get.toNamed(RouteHelper.rideDetailsScreen, arguments: ride.id);
-      if (mounted) controller.loadData(shouldLoad: false);
-    });
+    );
   }
 
   @override
